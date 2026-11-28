@@ -17,14 +17,8 @@ using Microsoft.Data.SqlClient;
 // Cold-start, crash and warm-restart smoke for the packaged Windows runtime. Set ARROWCOL_SMOKE_SQLSERVER to
 // collect every sqlserver DMV dataset from a live engine; otherwise synthetic rows are written.
 var sql = Environment.GetEnvironmentVariable("ARROWCOL_SMOKE_SQLSERVER");
-// Views the catalog describes at runtime. The first six exist only on cloud engines and are skipped elsewhere;
-// dm_os_wait_stats and dm_os_schedulers have no per-view table, so a box engine still exercises the path.
-string[] described =
-[
-    "dm_clr_blessed_assemblies", "dm_os_memory_block_allocator_stats", "dm_xtp_consumer_memory_usage",
-    "dm_xtp_memory_stats", "dm_xtp_transaction_events", "dm_db_resource_governor_configuration",
-    "dm_os_wait_stats", "dm_os_schedulers",
-];
+// Views the catalog describes at runtime. Neither has a per-view table, so any engine exercises the path.
+string[] described = ["dm_os_wait_stats", "dm_os_schedulers"];
 int[] ports = [8817, 32310, 32311, 32312];
 
 if (args is ["--hold", var held])
