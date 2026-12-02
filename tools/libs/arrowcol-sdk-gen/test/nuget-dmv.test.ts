@@ -34,7 +34,7 @@ test('catalog keeps the legacy tables and adds PaaS families and one bounded tab
   const datasets = dmvCatalog(fixture, source);
   const count = (family: string) => datasets.filter(dataset => dataset.family === family).length;
   assert.deepEqual([datasets.length, count('sqlserver_dmv_v2'), count('sqldb_single_database'), count('sqldb_elastic_pool'),
-    count('sqlmi'), count('dmv')], [139, 32, 9, 7, 9, 82]);
+    count('sqlmi'), count('dmv')], [140, 32, 9, 7, 9, 83]);
   assert.equal(new Set(datasets.map(dataset => dataset.table)).size, datasets.length);
   const legacy = dmvDefinitions(fixture);
   for (const dataset of datasets.filter(dataset => dataset.family === 'sqlserver_dmv_v2')) {
@@ -44,6 +44,13 @@ test('catalog keeps the legacy tables and adds PaaS families and one bounded tab
   const pool = datasets.find(dataset => dataset.family === 'sqldb_elastic_pool' && dataset.dataset === 'wait_stats');
   assert.deepEqual(pool?.columns.slice(-4).map(column => column.name), source.identity.map(text => text.split(' ')[0]));
   assert.deepEqual(pool?.targets, ['sqldb_elastic_pool']);
+  const databaseWaits = datasets.find(dataset => dataset.table === 'telemetry.dmv.dm_db_wait_stats');
+  assert.equal(databaseWaits?.source, 'sys.dm_db_wait_stats');
+  assert.deepEqual(databaseWaits?.targets, ['sqldb_single_database']);
+  assert.deepEqual(databaseWaits?.columns.map(column => column.name), [
+    'customer_id', 'sample_time_utc', ...source.identity.map(text => text.split(' ')[0]),
+    'wait_type', 'waiting_tasks_count', 'wait_time_ms', 'max_wait_time_ms', 'signal_wait_time_ms',
+  ]);
   const entities = datasets.find(dataset => dataset.dataset === 'dm_db_uncontained_entities');
   assert.equal(entities?.source, 'sys.dm_db_uncontained_entities');
   assert.deepEqual(entities?.columns.slice(0, 2), [

@@ -93,7 +93,7 @@ or released SQL Server 2025 metadata, recorded per entry as `provenance`.
 | Family | Tables | Contents |
 | --- | --- | --- |
 | `sqlserver_dmv_v2` | 32 | The existing schema-only fixture tables, unchanged |
-| `dmv` | 82 | One `telemetry.dmv.<view>` per view, with source, projection, `TOP`/`ORDER BY`, watermark, interval and `targets` (`sqlserver`, `sqldb_single_database`, `sqldb_elastic_pool`, `sqlmi`) |
+| `dmv` | 83 | One `telemetry.dmv.<view>` per view, with source, projection, `TOP`/`ORDER BY`, watermark, interval and `targets` (`sqlserver`, `sqldb_single_database`, `sqldb_elastic_pool`, `sqlmi`) |
 | `sqldb_single_database`, `sqldb_elastic_pool`, `sqlmi` | 25 | Explicit PaaS queries over public views |
 
 | `Arrowcol.Dmv` API | Behaviour |
@@ -122,6 +122,10 @@ benchmark's `telemetry.sqlserver`. It preserves fixture field order, requires
 `DECIMAL(38,12)` (supply invariant decimal strings without rounding); counters
 and other approximate metrics stay binary64 `DOUBLE`. UTC timestamps use
 epoch microseconds.
+
+For `sqldb_single_database`, `telemetry.dmv.dm_db_wait_stats` samples the
+connected database's cumulative wait counters every five minutes. It is
+separate from the existing elastic-pool `wait_stats` dataset.
 
 | Producer command | Requirements / result |
 | --- | --- |

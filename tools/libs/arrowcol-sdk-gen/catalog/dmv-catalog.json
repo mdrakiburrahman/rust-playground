@@ -141,6 +141,13 @@
       }
     },
     {
+      "view": "dm_db_wait_stats",
+      "interval": "00:05:00",
+      "provenance": ["sql-docs:sys-dm-db-wait-stats-azure-sql-database.md"],
+      "targets": ["sqldb_single_database"],
+      "columns": ["wait_type STRING", "waiting_tasks_count BIGINT", "wait_time_ms BIGINT", "max_wait_time_ms BIGINT", "signal_wait_time_ms BIGINT"]
+    },
+    {
       "view": "dm_db_xtp_checkpoint_stats",
       "interval": "00:05:00",
       "provenance": ["sql-server-2025"],
