@@ -71,8 +71,6 @@ public sealed record DmvDataset
                 throw Invalid($"column {column.Name} has an invalid decimal precision or scale");
             if (column.Source is not null && !ObjectName.IsMatch(column.Source)) throw Invalid($"column {column.Name} has an invalid source");
         }
-        if (Columns.FirstOrDefault(column => column.Name == DmvCatalog.CustomerId) is not { Type: "STRING", Nullable: false })
-            throw Invalid("customer_id STRING NOT NULL is required");
         if (Watermark is not null && (!names.Contains(Watermark) ||
             Columns.First(column => column.Name == Watermark).Type is not ("TIMESTAMP" or "BIGINT" or "INT")))
             throw Invalid("watermark must be a TIMESTAMP, BIGINT or INT column");

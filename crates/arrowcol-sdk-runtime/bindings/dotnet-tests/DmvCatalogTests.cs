@@ -51,17 +51,44 @@ public sealed class DmvCatalogTests
     public void CatalogRejectsUnsafeOrAmbiguousDatasets()
     {
         var latch = TestCatalog.Packaged.Get("dmv.dm_os_latch_stats");
+        Assert.Throws<InvalidDataException>(() => TestCatalog.Packaged.With([latch with { Dataset = "dm_os_latch_stats_copy" }]));
         DmvDataset[] invalid =
         [
-            latch with { Dataset = "dm_os_latch_stats_copy" },
             latch with { Query = "SELECT TOP (10) * FROM sys.dm_os_latch_stats", Top = 10 },
             latch with { Source = "sys.dm_os_latch_stats; DROP TABLE t" },
             latch with { OrderBy = "wait_time_ms DESC; --" },
             latch with { Watermark = "latch_class" },
-            latch with { Columns = latch.Columns.Where(column => column.Name != DmvCatalog.CustomerId).ToList() },
             latch with { Columns = [.. latch.Columns, new DmvColumn("payload", "BINARY")] },
+            latch with { Columns = [.. latch.Columns, new DmvColumn("observed_at", "TIMESTAMP_NTZ")] },
+            latch with { Columns = latch.Columns.Where(column => column.Name != DmvCatalog.SampleTime).ToList() },
         ];
 
-        Assert.All(invalid, dataset => Assert.Throws<InvalidDataException>(() => TestCatalog.Packaged.With([dataset])));
+        Assert.All(invalid, dataset => Assert.Throws<InvalidDataException>(dataset.Validate));
+    }
+
+    [Fact]
+    public void SchemaOnlyDatasetsLoadWithoutCustomerId()
+    {
+        var temp = Directory.CreateTempSubdirectory("arrowcol-dmv-");
+        try
+        {
+            var path = Path.Combine(temp.FullName, DmvCatalog.FileName);
+            File.WriteAllText(path, """
+                {"version": 1, "datasets": [{"family": "node", "dataset": "wait_stats", "table": "telemetry.node.wait_stats",
+                  "interval": "00:05:00", "optional": false, "targets": [], "provenance": [],
+                  "columns": [{"name": "sample_time_utc", "type": "TIMESTAMP"}, {"name": "wait_type", "type": "STRING", "nullable": false},
+                              {"name": "wait_time_ms", "type": "BIGINT"}]}]}
+                """);
+
+            var dataset = DmvCatalog.Load(path).Get("node.wait_stats");
+
+            Assert.False(dataset.Collectable);
+            Assert.DoesNotContain(dataset.Columns, column => column.Name == DmvCatalog.CustomerId);
+            Assert.Single(TestCatalog.Packaged.With([dataset]).Datasets, candidate => candidate.Id == "node.wait_stats");
+        }
+        finally
+        {
+            temp.Delete(recursive: true);
+        }
     }
 }

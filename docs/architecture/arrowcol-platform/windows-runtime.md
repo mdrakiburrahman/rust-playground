@@ -39,7 +39,82 @@ applies the contract above under one service-owned `Root`:
 | --- | --- |
 | Own | Takes an exclusive `Root/owner.lock`, rejects reparse points and refuses to start while any of the four ports is in use |
 | Verify | Hashes and holds open each runtime file against `runtime.json`; a mismatch throws `InvalidDataException` |
-| Prepare | Creates `state/`, `ddl/`, `contracts/`, `logs/` and `delta/`, an ACL-protected `identity.key`, and one DDL file per catalog table. Compiles missing contracts into `contracts/`. |
+| Prepare | Creates `state/`, `ddl/`, `contracts/`, `logs/` and `delta/`, an ACL-protected `identity.key`, and one DDL file per catalog table. Compiles missing contracts into `contracts/`. With `CollectorConfigPath`, copies that config to `collector.yaml` (see below). |
 | Start | Starts the catalog and then the collector in a kill-on-close job object, each after the previous one is ready. A crash of the owning process takes both down. |
-| Run | `Endpoint` is the Flight URI and `DeltaRoot` the warehouse. `Completion` faults if either process exits unexpectedly. |
+| Run | `Endpoint` is the Flight URI and `DeltaRoot` the catalog warehouse, where the packaged collector also writes. `Completion` faults if either process exits unexpectedly. |
 | Stop | `StopAsync` drains as above, bounded by `DrainTimeout`, and throws `ArrowcolException` unless both exit 0 |
+
+### Caller collector config
+
+`new WindowsLocalRuntimeOptions(root) { CollectorConfigPath = @"C:\...\collector.yaml" }`
+runs a caller-owned collector topology instead of `config.sdk.yaml`, for
+example buffer-and-forward through `processor:durable_buffer` and
+`exporter:arrow_flight` ([chaining](../../../crates/arrowcol-dataflow-components/README.md#collector-chaining),
+[durable admission](../../../crates/arrowcol-dataflow-components/README.md#delivery-semantics)).
+Unset, nothing changes. Ownership, ports, packaged-file verification, the catalog,
+readiness and drain stay the same.
+
+| Concern | Contract |
+| --- | --- |
+| File | Absolute path. Copied to `Root/collector.yaml`, held open without write sharing, and logged with its SHA-256. It is caller-owned and not in `runtime.json`. |
+| Checked before launch | Block-style YAML with literal values and exactly one of each listener: `listening_addr: 127.0.0.1:32310`, `admin_listening_addr: 127.0.0.1:32311`, `bind_address: 127.0.0.1:32312` (`engine.http_admin`), plus a catalog `endpoint: http://127.0.0.1:8817`. Anything else throws `InvalidDataException`. |
+| Checked by the collector | Node schemas and wiring. A rejected config fails `StartAsync` with the `logs/dataflow.log` tail. |
+| Environment | Inherited `ARROWCOL_*` variables are removed, so the collector receives only the key file. `ARROWCOL_DELTA_ROOT` and `ARROWCOL_PARTITION_GRANULARITY` are set only for the packaged config; write literal paths such as the WAL `path` (for example under `Root`). |
+| Drain | Keep `engine.shutdown_drain_timeout_seconds` below `DrainTimeout`. `StopAsync` still requires exit 0; a non-zero exit, such as one with undelivered backlog, throws after cleanup and leaves the WAL for replay. |
+
+```yaml
+version: otel_dataflow/v1
+engine:
+  shutdown_drain_timeout_seconds: 60
+  http_admin:
+    bind_address: '127.0.0.1:32312'
+policies:
+  resources:
+    core_allocation:
+      type: core_count
+      count: 1
+groups:
+  arrowcol:
+    pipelines:
+      ingest:
+        nodes:
+          flight:
+            type: receiver:arrow_flight
+            config:
+              listening_addr: '127.0.0.1:32310'
+              admin_listening_addr: '127.0.0.1:32311'
+              native_quiver: true
+              catalog:
+                type: remote
+                endpoint: 'http://127.0.0.1:8817'
+              routing:
+                type: standalone
+              registration:
+                instance_key: shared-collector
+                flight_endpoint: '127.0.0.1:32310'
+                max_concurrent_streams: 128
+                registration_ttl: 30s
+                buffered_bytes_limit: 134217728
+                buffered_rows_limit: 1000000
+                buffered_batches_limit: 256
+              limits:
+                admission_timeout: 30s
+                max_stream_duration: 5m
+          durable:
+            type: processor:durable_buffer
+            config:
+              path: 'C:/ProgramData/MyAgent/arrowcol/quiver'
+              wal_flush_interval: 0s
+              retention_size_cap: 4 GiB
+              size_cap_policy: backpressure
+          forward:
+            type: exporter:arrow_flight
+            config:
+              endpoint: 'http://gateway.example:32010'
+              timeout: 5s
+        connections:
+          - from: flight
+            to: durable
+          - from: durable
+            to: forward
+```

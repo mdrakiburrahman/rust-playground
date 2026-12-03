@@ -107,6 +107,22 @@ public sealed class DmvWriterTests
     }
 
     [Fact]
+    public async Task WriterRejectsDatasetsWithoutCustomerId()
+    {
+        var latch = Packaged.Get("dmv.dm_os_latch_stats");
+        var anonymous = latch with { Columns = latch.Columns.Where(column => column.Name != DmvCatalog.CustomerId).ToList() };
+        var sink = new RecordingSink();
+
+        var written = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            DmvWriter.WriteAsync(LatchRows(1), anonymous, Options(sink), TestContext.Current.CancellationToken));
+        var collected = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            DmvWriter.CollectAsync(new Microsoft.Data.SqlClient.SqlConnection(), anonymous, Options(sink), TestContext.Current.CancellationToken));
+
+        Assert.All([written, collected], error => Assert.Contains("customer_id STRING NOT NULL", error.Message, StringComparison.Ordinal));
+        Assert.Empty(sink.Streams);
+    }
+
+    [Fact]
     public async Task ReaderColumnsMapByNameAndEncodeContractTypes()
     {
         var table = new DataTable();

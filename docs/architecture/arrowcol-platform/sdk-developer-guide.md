@@ -98,12 +98,12 @@ or released SQL Server 2025 metadata, recorded per entry as `provenance`.
 
 | `Arrowcol.Dmv` API | Behaviour |
 | --- | --- |
-| `DmvCatalog.LoadPackaged()`, `ForTarget(target)`, `Get(id)`, `With(datasets)` | Load and select datasets. `Collectable` datasets have a `Query` or `Source`. |
+| `DmvCatalog.LoadPackaged()`, `ForTarget(target)`, `Get(id)`, `With(datasets)` | Load and select datasets. `Collectable` datasets have a `Query` or `Source`. `customer_id` is optional in a catalog; packaged and described datasets carry it. |
 | `DmvCatalog.DescribeAsync(connection, family, target, views)` | Describes views from server metadata with an explicit, bounded projection (`DmvViewSpec`: `Top` 1000, `OrderBy`, `Watermark`, `Exclude`, `Columns`). Absent views are omitted. Results carry provenance `runtime`; keep them and their compiled contracts machine-local. |
 | `DmvWriter.CollectAsync(connection, dataset, options)` | Runs the dataset's projection and streams it. A view the engine does not expose writes nothing, columns it lacks are null, and an `Optional` dataset that fails with a SQL error is skipped. |
-| `DmvWriter.WriteAsync(reader, dataset, options)` | Streams any `DbDataReader` into the dataset's contract. Columns match by name, case-insensitively and then ignoring underscores. `customer_id` and `Constants` are filled in, and `sample_time_utc` defaults to the read time. |
+| `DmvWriter.WriteAsync(reader, dataset, options)` | Streams any `DbDataReader` into the dataset's contract. Columns match by name, case-insensitively and then ignoring underscores. `customer_id` and `Constants` are filled in, and `sample_time_utc` defaults to the read time. Both methods throw `InvalidOperationException` for a dataset without `customer_id STRING NOT NULL`. |
 | `DmvWriteOptions(endpoint, customerId)` | Batches of at most 1024 rows or 8 MiB. Each batch gets 3 attempts on a fresh stream. `Continuous` (the default) drops a batch that still fails and continues; otherwise the write throws. `Watermarks` keep incremental sources moving. |
-| `WindowsLocalRuntime.StartAsync(new(root) { Catalog = catalog })` | Starts and owns the packaged catalog and collector, then serves `Endpoint`, `Catalog` and `DeltaRoot`. |
+| `WindowsLocalRuntime.StartAsync(new(root) { Catalog = catalog })` | Starts and owns the packaged catalog and collector, then serves `Endpoint`, `Catalog` and `DeltaRoot`. `CollectorConfigPath` runs a [caller collector config](windows-runtime.md#caller-collector-config) instead of the packaged Flight-to-Delta one. |
 
 ```csharp
 var catalog = DmvCatalog.LoadPackaged()
