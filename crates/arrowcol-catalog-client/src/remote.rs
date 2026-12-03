@@ -155,7 +155,7 @@ impl RemoteCatalogClient {
             .await
             .map_err(|error| failure(format!("catalog connection failed: {error}")))?;
         let client = Arc::new(Self {
-            rpc: RpcClient::new(channel.clone()),
+            rpc: RpcClient::new(channel.clone()).max_decoding_message_size(crate::MAX_CATALOG_RESPONSE_BYTES),
             channel,
             cache: Mutex::new(Cache::default()),
             maximum_age,

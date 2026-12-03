@@ -1318,6 +1318,16 @@ impl rpc::schema_catalog_server::SchemaCatalog for CatalogService {
     }
 }
 
+/// Serves CES with 8 MiB requests and responses up to
+/// [`MAX_CATALOG_RESPONSE_BYTES`](arrowcol_catalog_client::MAX_CATALOG_RESPONSE_BYTES), which remote clients accept.
+pub fn schema_catalog_server<S: rpc::schema_catalog_server::SchemaCatalog>(
+    service: S,
+) -> rpc::schema_catalog_server::SchemaCatalogServer<S> {
+    rpc::schema_catalog_server::SchemaCatalogServer::new(service)
+        .max_decoding_message_size(8 * 1024 * 1024)
+        .max_encoding_message_size(arrowcol_catalog_client::MAX_CATALOG_RESPONSE_BYTES)
+}
+
 /// CES endpoint that requires signed identity metadata for every read.
 #[derive(Clone)]
 pub struct CatalogCesService {

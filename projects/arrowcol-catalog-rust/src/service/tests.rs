@@ -752,6 +752,60 @@ async fn catalog_flight_rejects_anonymous_metadata_reads() -> Result<()> {
     Ok(())
 }
 
+/// Scenario: A full catalog snapshot outgrows tonic's 4 MiB default response limit, as a few hundred DMV tables do.
+/// Guarantees: The catalog encodes it and a remote client connects and serves every table from that snapshot.
+#[tokio::test]
+async fn remote_client_loads_a_snapshot_larger_than_four_mebibytes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let service = CatalogService::open(config(root.path())).await?;
+    let columns = (0..400)
+        .map(|index| format!("metric_value_with_a_descriptive_name_{index:04} DOUBLE"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut tables = 0;
+    while service
+        .get_snapshot(Request::new(rpc::Empty {}))
+        .await?
+        .into_inner()
+        .encoded_len()
+        <= 5 * 1024 * 1024
+    {
+        anyhow::ensure!(tables < 200, "snapshot did not outgrow 5 MiB");
+        service
+            .apply_sql(&format!(
+                "CREATE TABLE arrowcol.default.wide_{tables:03} ({columns}) USING DELTA"
+            ))
+            .await?;
+        tables += 1;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(crate::schema_catalog_server(service.clone()))
+            .serve_with_incoming_shutdown(tokio_stream::wrappers::TcpListenerStream::new(listener), async {
+                let _ = stopped.await;
+            }),
+    );
+    let client = RemoteCatalogClient::connect_with_signer(
+        &endpoint,
+        Duration::from_secs(30),
+        InternalRequestSigner::from_secret(b"catalog-integration-key-at-least-32-bytes".to_vec())?,
+    )
+    .await?;
+    for index in 0..tables {
+        let identity = name_identity(&["arrowcol".into(), "default".into(), format!("wide_{index:03}")])?;
+        assert_eq!(client.table(&identity).await?.versions.len(), 1);
+    }
+    assert_eq!(client.metrics().misses, 0, "every table must come from the snapshot");
+    shutdown
+        .send(())
+        .map_err(|()| anyhow::anyhow!("server already stopped"))?;
+    server.await??;
+    Ok(())
+}
+
 #[tokio::test]
 async fn flight_sql_and_warm_cache_count_actual_catalog_calls() -> Result<()> {
     let root = tempfile::tempdir()?;

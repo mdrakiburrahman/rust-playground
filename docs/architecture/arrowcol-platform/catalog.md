@@ -6,7 +6,7 @@
 | --- | --- |
 | Flight SQL `DoPut` | Spark SQL `CommandStatementUpdate`; CREATE, nullable ADD, SET/UNSET TBLPROPERTIES, external DROP and CREATE DATABASE; standard update result plus committed schema identity/version/fingerprint in `x-arrowcol-ddl-completion-bin` response headers for table-schema completions |
 | Flight SQL queries | SHOW TABLES, SHOW TBLPROPERTIES and DESCRIBE TABLE; prepared query watermarks reject catalog changes before retrieval |
-| gRPC metadata | `SchemaCatalog.GetTable` / atomic `GetSnapshot`; committed history, Arrow IPC, manifest and protobuf descriptors |
+| gRPC metadata | `SchemaCatalog.GetTable` / atomic `GetSnapshot`; committed history, Arrow IPC, manifest and protobuf descriptors. Requests are capped at 8 MiB and responses at 64 MiB (`MAX_CATALOG_RESPONSE_BYTES`), which `RemoteCatalogClient` also decodes; a full snapshot of a few hundred tables exceeds tonic's 4 MiB default. |
 | Contract preparation/promotion | Read-only `PrepareTable` freezes an exact managed v1 candidate; `PromoteTable` checks all identity/schema/policy/artifact bytes and uses the existing Delta commit path |
 | Change events | `GetCurrentEventId`, `GetEvents(from)` and `Watch(from)`; CREATE_TABLE, ALTER_TABLE, DROP_TABLE, SET_PROPS |
 | Table model | Catalog/database/table, provider, location, comment, partition columns and TBLPROPERTIES |
