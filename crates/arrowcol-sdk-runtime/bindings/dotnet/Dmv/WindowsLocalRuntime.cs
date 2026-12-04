@@ -14,6 +14,7 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Arrowcol.Client;
@@ -29,6 +30,12 @@ public sealed record WindowsLocalRuntimeOptions(string Root)
     public string? RuntimeDirectory { get; init; }
     /// <summary>Datasets to register; defaults to <see cref="DmvCatalog.LoadPackaged"/>.</summary>
     public DmvCatalog? Catalog { get; init; }
+    /// <summary>
+    /// Absolute path of a caller-owned collector config to run instead of the packaged Flight-to-Delta
+    /// <c>config.sdk.yaml</c>. It is copied to <c>&lt;Root&gt;/collector.yaml</c> and must keep the runtime's fixed
+    /// loopback listeners and catalog endpoint.
+    /// </summary>
+    public string? CollectorConfigPath { get; init; }
     public TimeSpan StartupTimeout { get; init; } = TimeSpan.FromMinutes(3);
     /// <summary>Bound for each process to exit during <see cref="WindowsLocalRuntime.StopAsync"/>.</summary>
     public TimeSpan DrainTimeout { get; init; } = TimeSpan.FromSeconds(85);
@@ -37,7 +44,7 @@ public sealed record WindowsLocalRuntimeOptions(string Root)
 
 /// <summary>
 /// Owns a loopback ArrowCol catalog and collector on Windows: verifies the packaged executables, registers every
-/// catalog table, waits for readiness and drains to Delta on stop. Child processes die with the owning process.
+/// catalog table, waits for readiness and drains the collector on stop. Child processes die with the owning process.
 /// </summary>
 public sealed class WindowsLocalRuntime : IAsyncDisposable
 {
@@ -45,11 +52,20 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
     private const string CatalogExe = "arrowcol-catalog-rust.exe";
     private const string DataflowExe = "arrowcol-dataflow-rust.exe";
     private const string ConfigFile = "config.sdk.yaml";
+    private const string CallerConfigFile = "collector.yaml";
     private const string CatalogListen = "127.0.0.1:8817";
     private const string ReadyUrl = "http://127.0.0.1:32311/readyz";
     private const string StatusUrl = "http://127.0.0.1:32312/api/v1/status";
     private const string ShutdownUrl = "http://127.0.0.1:32312/api/v1/groups/shutdown?wait=false&timeout_secs=60";
     private static readonly int[] Ports = [8817, 32310, 32311, 32312];
+    private static readonly (string Key, string Address)[] CollectorListeners =
+        [("listening_addr", "127.0.0.1:32310"), ("admin_listening_addr", "127.0.0.1:32311"), ("bind_address", "127.0.0.1:32312")];
+    private static readonly Regex ListenerLine = new(
+        @"^[ \t]*(?<key>listening_addr|admin_listening_addr|bind_address)[ \t]*:[ \t]*(?:""(?<value>[^""]*)""|'(?<value>[^']*)'|(?<value>[^\s#]+))",
+        RegexOptions.Multiline | RegexOptions.CultureInvariant);
+    private static readonly Regex CatalogLine = new(
+        @"^[ \t]*endpoint[ \t]*:[ \t]*(?:""http://127\.0\.0\.1:8817""|'http://127\.0\.0\.1:8817'|http://127\.0\.0\.1:8817)[ \t]*(?:#.*)?\r?$",
+        RegexOptions.Multiline | RegexOptions.CultureInvariant);
     private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(500);
 
     private readonly WindowsLocalRuntimeOptions options;
@@ -75,7 +91,10 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
     public string Endpoint => "http://127.0.0.1:32310";
     /// <summary>The served catalog; every dataset has a <see cref="DmvDataset.ContractPath"/>.</summary>
     public DmvCatalog Catalog { get; private set; } = null!;
-    /// <summary>Delta warehouse: <c>&lt;Root&gt;/delta/&lt;catalog&gt;/&lt;schema&gt;/&lt;table&gt;</c>.</summary>
+    /// <summary>
+    /// Catalog warehouse: <c>&lt;Root&gt;/delta/&lt;catalog&gt;/&lt;schema&gt;/&lt;table&gt;</c>. The packaged collector writes
+    /// here; a caller collector config writes wherever its exporters point.
+    /// </summary>
     public string DeltaRoot { get; private set; } = "";
     /// <summary>Completes after a clean stop; faults if a process exits unexpectedly or the drain fails.</summary>
     public Task Completion => completion.Task;
@@ -95,6 +114,8 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
             throw new ArgumentException("Root must be an absolute path.", nameof(options));
         if (options.StartupTimeout <= TimeSpan.Zero || options.DrainTimeout <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(options), "Timeouts must be positive.");
+        if (options.CollectorConfigPath is { } config && (string.IsNullOrWhiteSpace(config) || !Path.IsPathFullyQualified(config)))
+            throw new ArgumentException("CollectorConfigPath must be an absolute path.", nameof(options));
         var runtime = new WindowsLocalRuntime(options);
         try
         {
@@ -123,6 +144,7 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
         var contracts = Prepare("contracts");
         var logDirectory = Prepare("logs");
         DeltaRoot = Prepare("delta");
+        var collectorConfig = PrepareCollectorConfig(root, runtimeDirectory, options.CollectorConfigPath, pinned, options.Log);
         keyFile = EnsureKey(Path.Combine(root, "identity.key"));
         foreach (var port in Ports) EnsurePortFree(port);
 
@@ -134,12 +156,14 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
         job = JobHandle.Create();
         catalogLog = OpenLog(Path.Combine(logDirectory, "catalog.log"));
         dataflowLog = OpenLog(Path.Combine(logDirectory, "dataflow.log"));
-        catalogProcess = Launch(CatalogExe, catalogLog,
+        catalogProcess = Launch(CatalogExe, catalogLog, DeltaRoot,
             "--listen", CatalogListen, "--warehouse-root", new Uri(DeltaRoot).AbsoluteUri, "--state-dir", state,
             "--ddl-dir", ddl, "--ddl-auth-mode", "signed_identity", "--ingestion-layout", "--shutdown-on-stdin-eof");
         await WaitReadyAsync(catalogProcess, catalogLog, "catalog", CatalogHealthyAsync, startup.Token, cancellationToken)
             .ConfigureAwait(false);
-        dataflowProcess = Launch(DataflowExe, dataflowLog, "--config", Path.Combine(runtimeDirectory, ConfigFile));
+        // The Delta variables configure the packaged collector's Delta exporter; a caller config owns its exporters.
+        dataflowProcess = Launch(DataflowExe, dataflowLog, options.CollectorConfigPath is null ? DeltaRoot : null,
+            "--config", collectorConfig);
         await WaitReadyAsync(dataflowProcess, dataflowLog, "collector", async token =>
             await OkAsync(ReadyUrl, token).ConfigureAwait(false) && await OkAsync(StatusUrl, token).ConfigureAwait(false),
             startup.Token, cancellationToken).ConfigureAwait(false);
@@ -148,12 +172,15 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
             process.Exited += (_, _) => Unexpected(process, name, log);
         foreach (var (process, name, log) in new[] { (catalogProcess, "catalog", catalogLog), (dataflowProcess, "collector", dataflowLog) })
             if (process.HasExited) Unexpected(process, name, log);
-        options.Log?.Invoke($"ArrowCol runtime ready at {Endpoint} with {Catalog.Datasets.Count} tables under {DeltaRoot}");
+        options.Log?.Invoke(options.CollectorConfigPath is null
+            ? $"ArrowCol runtime ready at {Endpoint} with {Catalog.Datasets.Count} tables under {DeltaRoot}"
+            : $"ArrowCol runtime ready at {Endpoint} with {Catalog.Datasets.Count} tables using collector config {collectorConfig}");
     }
 
     /// <summary>
-    /// Drains the collector to Delta, then the catalog, each bounded by the drain timeout. Stop producers first. Throws
-    /// <see cref="ArrowcolException"/> if either process does not exit cleanly; the processes are gone either way.
+    /// Drains the collector through its exporters (to Delta with the packaged config), then the catalog, each bounded
+    /// by the drain timeout. Stop producers first. Throws <see cref="ArrowcolException"/> if either process does not
+    /// exit cleanly; the processes are gone either way.
     /// </summary>
     public async Task StopAsync(CancellationToken cancellationToken = default)
     {
@@ -241,7 +268,7 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
     }
 
     [SupportedOSPlatform("windows")]
-    private Process Launch(string executable, BoundedLog log, params string[] arguments)
+    private Process Launch(string executable, BoundedLog log, string? deltaRoot, params string[] arguments)
     {
         var info = new ProcessStartInfo(Path.Combine(runtimeDirectory, executable))
         {
@@ -253,12 +280,7 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
             WorkingDirectory = root,
         };
         foreach (var argument in arguments) info.ArgumentList.Add(argument);
-        foreach (var name in info.Environment.Keys.Where(key => key.StartsWith("ARROWCOL_", StringComparison.OrdinalIgnoreCase)).ToList())
-            info.Environment.Remove(name);
-        info.Environment["ARROWCOL_CATALOG_DDL_IDENTITY_SECRET_FILE"] = keyFile;
-        info.Environment["ARROWCOL_DELTA_ROOT"] = DeltaRoot.Replace('\\', '/');
-        info.Environment["ARROWCOL_PARTITION_GRANULARITY"] = "hour";
-        if (!info.Environment.ContainsKey("RUST_LOG")) info.Environment["RUST_LOG"] = "warn";
+        SetEnvironment(info.Environment, keyFile, deltaRoot);
         var process = new Process { StartInfo = info, EnableRaisingEvents = true };
         process.OutputDataReceived += (_, line) => log.Write(line.Data);
         process.ErrorDataReceived += (_, line) => log.Write(line.Data);
@@ -344,6 +366,61 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// Replaces inherited <c>ARROWCOL_*</c> variables with the key file and, when <paramref name="deltaRoot"/> is set,
+    /// the Delta root and hourly ingestion partitioning.
+    /// </summary>
+    internal static void SetEnvironment(IDictionary<string, string?> environment, string keyFile, string? deltaRoot)
+    {
+        foreach (var name in environment.Keys.Where(key => key.StartsWith("ARROWCOL_", StringComparison.OrdinalIgnoreCase)).ToList())
+            environment.Remove(name);
+        environment["ARROWCOL_CATALOG_DDL_IDENTITY_SECRET_FILE"] = keyFile;
+        if (deltaRoot is not null)
+        {
+            environment["ARROWCOL_DELTA_ROOT"] = deltaRoot.Replace('\\', '/');
+            environment["ARROWCOL_PARTITION_GRANULARITY"] = "hour";
+        }
+        if (!environment.ContainsKey("RUST_LOG")) environment["RUST_LOG"] = "warn";
+    }
+
+    /// <summary>
+    /// Returns the collector config to run: the verified packaged config, or the caller's config copied under
+    /// <paramref name="root"/>, held open against writes, checked and logged with its SHA-256.
+    /// </summary>
+    internal static string PrepareCollectorConfig(
+        string root, string runtimeDirectory, string? callerConfig, List<FileStream> pinned, Action<string>? log)
+    {
+        if (callerConfig is null) return Path.Combine(runtimeDirectory, ConfigFile);
+        var path = Path.Combine(root, CallerConfigFile);
+        if (File.Exists(path)) RejectReparsePoint(path);
+        File.Copy(callerConfig, path, overwrite: true);
+        var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        pinned.Add(stream);
+        var bytes = new byte[stream.Length];
+        stream.ReadExactly(bytes);
+        ValidateCollectorConfig(Encoding.UTF8.GetString(bytes));
+        log?.Invoke($"ArrowCol collector config {path} (from {callerConfig}) SHA-256 {Convert.ToHexString(SHA256.HashData(bytes))}");
+        return path;
+    }
+
+    /// <summary>
+    /// Requires the fixed loopback listeners and catalog endpoint that readiness, <see cref="Endpoint"/> and shutdown
+    /// use. Expects block-style YAML with literal values; the collector validates everything else when it starts.
+    /// </summary>
+    internal static void ValidateCollectorConfig(string yaml)
+    {
+        var listeners = ListenerLine.Matches(yaml).Select(match => (Key: match.Groups["key"].Value, Address: match.Groups["value"].Value)).ToList();
+        foreach (var (key, address) in CollectorListeners)
+        {
+            var found = listeners.Where(listener => listener.Key == key).Select(listener => listener.Address).ToList();
+            if (found is not [var only] || only != address)
+                throw new InvalidDataException(
+                    $"Collector config must set {key}: {address} exactly once; found {(found.Count == 0 ? "none" : string.Join(", ", found))}");
+        }
+        if (!CatalogLine.IsMatch(yaml))
+            throw new InvalidDataException($"Collector config must use the runtime catalog, endpoint: http://{CatalogListen}");
     }
 
     private void VerifyRuntime()

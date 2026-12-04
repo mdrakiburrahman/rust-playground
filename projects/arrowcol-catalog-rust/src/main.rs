@@ -141,11 +141,10 @@ async fn main() -> Result<()> {
                 .max_decoding_message_size(8 * 1024 * 1024)
                 .max_encoding_message_size(8 * 1024 * 1024),
         )
-        .add_service(
-            rpc::schema_catalog_server::SchemaCatalogServer::new(CatalogCesService::new(service, ddl_identity_policy))
-                .max_decoding_message_size(8 * 1024 * 1024)
-                .max_encoding_message_size(8 * 1024 * 1024),
-        )
+        .add_service(arrowcol_catalog_rust::schema_catalog_server(CatalogCesService::new(
+            service,
+            ddl_identity_policy,
+        )))
         .serve_with_shutdown(args.listen, async move {
             #[cfg(unix)]
             let signal = tokio::select! {

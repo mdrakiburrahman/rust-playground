@@ -111,6 +111,7 @@ public static class DmvWriter
         ArgumentNullException.ThrowIfNull(options);
         if (!dataset.Collectable) throw new InvalidOperationException($"{dataset.Id} is a schema-only table; write it with WriteAsync");
         options.Validate();
+        RequireCustomerId(dataset);
         try
         {
             await DmvSql.OpenAsync(connection, cancellationToken).ConfigureAwait(false);
@@ -153,6 +154,7 @@ public static class DmvWriter
         ArgumentNullException.ThrowIfNull(dataset);
         ArgumentNullException.ThrowIfNull(options);
         options.Validate();
+        RequireCustomerId(dataset);
         var contract = DmvContract.Load(dataset.ContractPath
             ?? throw new InvalidOperationException($"{dataset.Id} has no contract; use CompileMissingContracts or the runtime catalog"));
         var sink = options.Sink ?? ArrowcolSink.Instance;
@@ -243,6 +245,13 @@ public static class DmvWriter
         {
             await DiscardAsync().ConfigureAwait(false);
         }
+    }
+
+    /// <summary>The writer fills <c>customer_id</c> from <see cref="DmvWriteOptions.CustomerId"/>, so every written table needs it.</summary>
+    private static void RequireCustomerId(DmvDataset dataset)
+    {
+        if (dataset.Columns.FirstOrDefault(column => column.Name == DmvCatalog.CustomerId) is not { Type: "STRING", Nullable: false })
+            throw new InvalidOperationException($"{dataset.Id} has no customer_id STRING NOT NULL column; DmvWriter cannot write it");
     }
 
     private static Func<DbDataReader, DateTime, object?>[] Plan(

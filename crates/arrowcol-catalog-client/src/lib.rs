@@ -10,6 +10,10 @@ pub use internal_auth::{
 };
 pub use remote::{CacheMetrics, RemoteCatalogClient, decode_table, identity_from_request, table_request};
 
+/// Largest catalog RPC response the remote client decodes and the catalog encodes. A full `GetSnapshot` carries every
+/// table's schema history and descriptors, so a few hundred tables outgrow tonic's 4 MiB default.
+pub const MAX_CATALOG_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Generated catalog metadata and change-event RPC types.
 pub mod rpc {
     #![allow(missing_docs, clippy::missing_errors_doc, clippy::clone_on_ref_ptr)]
