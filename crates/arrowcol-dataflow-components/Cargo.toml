@@ -57,6 +57,7 @@ otel-arrow-dfe-engine = { path = "../../submodules/otel-arrow/rust/otap-dataflow
 otel-arrow-dfe-otap = { path = "../../submodules/otel-arrow/rust/otap-dataflow/crates/otap", default-features = false, features = ["crypto-ring", "test-utils"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 tokio = { version = "1", features = ["test-util"] }
+tracing-subscriber.workspace = true
 uuid = { version = "1", features = ["v5"] }
 
 [lints.rust]
