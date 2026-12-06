@@ -2,10 +2,10 @@ use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use arrowcol_routing::{AdmissionPressureGauge, PressurePolicy, RoutingPolicy};
 use clap::{Parser, ValueEnum};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Command-line options for the router process.
 #[derive(Clone, Debug, Parser)]
@@ -229,10 +229,19 @@ impl RouterConfig {
             (1..=1_048_576).contains(&self.auth.edge_replay_max_nonces),
             "auth.edge_replay_max_nonces must be between 1 and 1048576"
         );
-        ensure!(
-            self.auth.edge_secret_file != self.auth.internal_signing_secret_file,
-            "edge and internal signing secrets must use different files"
-        );
+        match (self.auth.edge_verification, &self.auth.edge_secret_file) {
+            (EdgeVerificationMode::HmacSha256, Some(edge_secret_file)) => ensure!(
+                *edge_secret_file != self.auth.internal_signing_secret_file,
+                "edge and internal signing secrets must use different files"
+            ),
+            (EdgeVerificationMode::HmacSha256, None) => {
+                bail!("auth.edge_secret_file is required for hmac_sha256 edge verification")
+            }
+            (EdgeVerificationMode::DevOnlyUnsigned, Some(_)) => {
+                bail!("auth.edge_secret_file must be omitted for dev_only_unsigned edge verification")
+            }
+            (EdgeVerificationMode::DevOnlyUnsigned, None) => {}
+        }
         ensure!(
             (1..=65_535).contains(&self.upstream.max_h2_streams)
                 && (1..=2_147_483_647).contains(&self.upstream.stream_window_bytes)
@@ -692,14 +701,29 @@ pub enum AuthenticatorMode {
     DevOnlyAllowAll,
 }
 
+/// How the router trusts the external TLS terminator.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeVerificationMode {
+    /// Require a fresh, single-use HMAC-SHA256 assertion from the trusted edge.
+    #[default]
+    HmacSha256,
+    /// Accept requests without an edge assertion, for unauthenticated development deployments only.
+    DevOnlyUnsigned,
+}
+
 /// Authentication and signed internal identity configuration.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     /// Pluggable authenticator name.
     pub authenticator: AuthenticatorMode,
-    /// Secret used by the trusted external TLS terminator.
-    pub edge_secret_file: PathBuf,
+    /// Trusted-edge verification mode.
+    #[serde(default)]
+    pub edge_verification: EdgeVerificationMode,
+    /// Secret used by the trusted external TLS terminator; required for, and only allowed with, HMAC verification.
+    #[serde(default)]
+    pub edge_secret_file: Option<PathBuf>,
     /// Separate secret used to sign internal principal metadata.
     pub internal_signing_secret_file: PathBuf,
     /// Maximum edge assertion age.
