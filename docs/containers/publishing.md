@@ -1,7 +1,8 @@
 # Container publishing
 
 The repository publishes the devcontainer, seven production runtime images,
-and the retained `hello-world` sample image to GHCR through Nx targets.
+the `arrowcol-sqlserver` infrastructure image, and the retained `hello-world`
+sample image to GHCR through Nx targets.
 Run local publication from the source-built devcontainer so the pinned
 toolchain, Docker Buildx support, GitHub CLI state, and repository scripts match
 the development environment.
@@ -25,6 +26,16 @@ manifests.
 | `delta-maintenance` | `ghcr.io/mdrakiburrahman/rust-playground/delta-maintenance` | `npx --no-install nx run delta-maintenance:image-smoke` |
 | `arrow-tenant-stream` | `ghcr.io/mdrakiburrahman/rust-playground/arrow-tenant-stream` | `npx --no-install nx run arrow-tenant-stream:image-smoke` |
 | `kusto-explorer` | `ghcr.io/mdrakiburrahman/rust-playground/kusto-explorer` | `npx --no-install nx run kusto-explorer:image-smoke` |
+| `arrowcol-sqlserver` | `ghcr.io/mdrakiburrahman/rust-playground/arrowcol-sqlserver` | `npx --no-install nx run arrowcol-sqlserver:image-smoke` |
+
+`arrowcol-sqlserver` is an infrastructure image, not a Rust production image.
+It wraps the pinned SQL Server 2022 base with the `arrowcol-infra` secret-file
+entrypoint, `database-bootstrap`, `arrowcol-migrate` and verification SQL. Its
+smoke covers both the default wrapper and UID/GID 10001 with all capabilities
+dropped and privilege escalation disabled. Each mode starts SQL Server, runs
+bootstrap and migrations twice, and runs the integration verification query.
+SQL assets remain mode `0444`; their directories are explicitly mode `0555`
+so non-root traversal does not depend on the BuildKit version.
 
 Each smoke target builds or reuses the local `linux/amd64` `:dev` image and
 validates its embedded configuration and bounded startup/shutdown contract. It
@@ -62,6 +73,17 @@ Published runtime tags are:
 Push-triggered runtime image publication is main-only. An explicit manual
 dispatch uses the selected ref; on `main`, the workflow publishes the branch,
 immutable SHA, and `latest` tags.
+
+To publish only the SQL image through the same build, smoke and manifest gates:
+
+```bash
+gh workflow run publish-images.yml --ref <branch> -f image_project=arrowcol-sqlserver
+```
+
+The optional `image_project` must name a validated runtime image project.
+Unknown names fail without publishing; combining it with `windows_only=true`
+also fails. Leaving both inputs unset preserves the full image matrix and its
+existing tag policy.
 
 ## Authenticate to GHCR
 

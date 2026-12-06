@@ -66,7 +66,8 @@ catalog-capable backend. `new_table` does not require a pre-existing table lease
 
 ## External TLS and identity
 
-TLS terminates at a trusted edge. Every non-public request must carry:
+TLS terminates at a trusted edge. With the default
+`auth.edge_verification: hmac_sha256`, every non-public request must carry:
 
 ```text
 x-arrowcol-edge-timestamp
@@ -102,11 +103,22 @@ Replay protection is process-local, not shared across replicas.
 
 Startup requires an explicit `auth.authenticator: dev_only_allow_all`. Missing,
 legacy `allow_all`, and unknown modes are rejected before listeners start.
-This development-only mode grants the same principal to every **edge-verified**
-request; it never bypasses the mandatory edge HMAC. Checked-in local, Compose,
+This development-only mode grants the same principal to every request that
+passes edge verification. Checked-in local, Compose,
 image-smoke and generated Kubernetes OAT configurations explicitly select it.
 These are development/qualification deployments, not production identity
 authentication. No production authenticator is implemented.
+
+| `auth.edge_verification` | `auth.edge_secret_file` | Edge behavior |
+| --- | --- | --- |
+| `hmac_sha256` (default) | required, different from the internal key | Signed edge assertion required |
+| `dev_only_unsigned` | must be omitted | Unsigned requests accepted; logs a startup warning |
+
+`dev_only_unsigned` is an explicit sandbox opt-in for a sender without edge
+credentials. It still requires POST `application/grpc`, rejects externally
+supplied `x-arrowcol-internal-auth-*` headers, validates routing and control
+metadata, and signs the internal identity with `auth.internal_signing_secret_file`.
+It is not authentication.
 
 After authentication the router strips edge proof and signs a bounded serialized `AuthContext` for the
 collector:

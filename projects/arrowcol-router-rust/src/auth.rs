@@ -187,7 +187,7 @@ impl EdgeRequestSigner {
 
 /// Trusted-edge verifier with bounded replay memory.
 pub struct EdgeVerifier {
-    signer: EdgeRequestSigner,
+    signer: Option<EdgeRequestSigner>,
     max_age_ms: u64,
     max_replay_nonces: usize,
     seen_nonces: Mutex<ReplayCache>,
@@ -241,11 +241,24 @@ impl EdgeVerifier {
             ));
         }
         Ok(Self {
-            signer: EdgeRequestSigner::new(secret)?,
+            signer: Some(EdgeRequestSigner::new(secret)?),
             max_age_ms,
             max_replay_nonces,
             seen_nonces: Mutex::new(ReplayCache::default()),
         })
+    }
+
+    /// Creates a development verifier that accepts requests without an edge assertion.
+    ///
+    /// Forged internal identity headers are still rejected.
+    #[must_use]
+    pub fn dev_only_unsigned() -> Self {
+        Self {
+            signer: None,
+            max_age_ms: 0,
+            max_replay_nonces: 0,
+            seen_nonces: Mutex::new(ReplayCache::default()),
+        }
     }
 
     /// Rejects direct traffic, forgery, stale assertions, and nonce replay.
@@ -255,6 +268,9 @@ impl EdgeVerifier {
     /// Returns a bounded authentication failure.
     pub fn verify(&self, method: &Method, path: &str, headers: &HeaderMap, now: UnixMillis) -> Result<(), AuthFailure> {
         reject_internal_identity_headers(headers)?;
+        let Some(signer) = &self.signer else {
+            return Ok(());
+        };
         let timestamp_text = header_text(headers, EDGE_TIMESTAMP_HEADER, AuthFailureKind::Missing)?;
         if timestamp_text.is_empty()
             || !timestamp_text.bytes().all(|byte| byte.is_ascii_digit())
@@ -298,7 +314,7 @@ impl EdgeVerifier {
             .decode(signature)
             .map_err(|_| AuthFailure::new(AuthFailureKind::Invalid, "edge signature is not base64url"))?;
         let canonical = canonical_edge_request(method, path, headers, timestamp, nonce)?;
-        let mut mac = HmacSha256::new_from_slice(&self.signer.secret)
+        let mut mac = HmacSha256::new_from_slice(&signer.secret)
             .map_err(|_| AuthFailure::new(AuthFailureKind::Internal, "could not initialize edge HMAC"))?;
         mac.update(canonical.as_bytes());
         mac.verify_slice(&decoded)

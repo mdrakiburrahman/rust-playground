@@ -1,0 +1,80 @@
+{
+  "name": "arrowcol-sqlserver",
+  "$schema": "../../../../node_modules/nx/schemas/project-schema.json",
+  "projectType": "application",
+  "metadata": {
+    "description": "Published SQL Server wrapper image for ArrowCol routing, built from the arrowcol-infra Compose context."
+  },
+  "implicitDependencies": ["arrowcol-infra"],
+  "targets": {
+    "image": {
+      "executor": "rust-playground-build:docker-build",
+      "cache": false,
+      "inputs": [
+        "default",
+        "^default",
+        "{workspaceRoot}/projects/arrowcol-infra/.dockerignore"
+      ],
+      "outputs": [
+        "{workspaceRoot}/target/images/arrowcol-sqlserver-load.txt"
+      ],
+      "options": {
+        "file": "{absProjectRoot}/Dockerfile",
+        "context": "{absWorkspaceRoot}/projects/arrowcol-infra",
+        "image": "ghcr.io/mdrakiburrahman/rust-playground/arrowcol-sqlserver",
+        "tags": ["dev"],
+        "buildArgs": ["VCS_REF={gitSha}"],
+        "requireCleanWorktree": true,
+        "platforms": ["linux/amd64"],
+        "output": "load",
+        "manifestFile": "{absWorkspaceRoot}/target/images/arrowcol-sqlserver-load.txt"
+      },
+      "configurations": {
+        "ci-verify": {
+          "cacheFrom": ["type=gha,version=2,scope={projectName}-image"],
+          "cacheTo": ["type=gha,version=2,scope={projectName}-image,mode=max"]
+        }
+      }
+    },
+    "image-smoke": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": ["image"],
+      "options": {
+        "command": "bash projects/arrowcol-infra/docker/sqlserver/image-smoke.sh",
+        "cwd": "{workspaceRoot}",
+        "forwardAllArgs": false
+      }
+    },
+    "publish": {
+      "executor": "rust-playground-build:docker-build",
+      "cache": false,
+      "inputs": [
+        "default",
+        "^default",
+        "{workspaceRoot}/projects/arrowcol-infra/.dockerignore"
+      ],
+      "outputs": [
+        "{workspaceRoot}/target/images/arrowcol-sqlserver-publish.txt"
+      ],
+      "options": {
+        "file": "{absProjectRoot}/Dockerfile",
+        "context": "{absWorkspaceRoot}/projects/arrowcol-infra",
+        "image": "ghcr.io/mdrakiburrahman/rust-playground/arrowcol-sqlserver",
+        "tags": ["{gitBranchTag}", "sha-{gitSha}"],
+        "immutableTags": ["sha-{gitSha}"],
+        "requireCleanWorktree": true,
+        "buildArgs": ["VCS_REF={gitSha}"],
+        "platforms": ["linux/amd64"],
+        "output": "push",
+        "manifestFile": "{absWorkspaceRoot}/target/images/arrowcol-sqlserver-publish.txt"
+      },
+      "configurations": {
+        "main": {
+          "tags": ["{gitBranchTag}", "sha-{gitSha}", "latest"]
+        }
+      }
+    }
+  },
+  "tags": ["scope:infra", "type:runtime-image"]
+}

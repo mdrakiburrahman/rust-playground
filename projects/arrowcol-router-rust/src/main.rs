@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use arrowcol_router_rust::{
-    AllowAllAuthenticator, Authenticator, AuthenticatorMode, Cli, EdgeVerifier, InternalIdentitySigner,
-    ProductionRouter, RouterConfig, RouterControlLoop, RouterMetrics, build_server, read_secret_file,
+    AllowAllAuthenticator, Authenticator, AuthenticatorMode, Cli, EdgeVerificationMode, EdgeVerifier,
+    InternalIdentitySigner, ProductionRouter, RouterConfig, RouterControlLoop, RouterMetrics, build_server,
+    read_secret_file,
 };
 use arrowcol_routing::{RoutingEngine, RoutingStore, SqlServerRoutingConfig, SqlServerRoutingStore};
 use clap::Parser;
@@ -32,7 +33,21 @@ fn main() -> Result<()> {
     }
 
     let _metrics_guard = arrowcol_buffer::MetricsGuard::install("arrowcol-router-rust")?;
-    let edge_secret = read_secret_file(&config.auth.edge_secret_file)?;
+    let edge_verifier = match (config.auth.edge_verification, &config.auth.edge_secret_file) {
+        (EdgeVerificationMode::HmacSha256, Some(edge_secret_file)) => EdgeVerifier::with_replay_capacity(
+            read_secret_file(edge_secret_file)?,
+            config.auth.edge_signature_max_age_ms,
+            config.auth.edge_replay_max_nonces,
+        )?,
+        (EdgeVerificationMode::DevOnlyUnsigned, None) => {
+            warn!(
+                "dev_only_unsigned accepts Flight requests without a trusted-edge HMAC assertion; not production authentication"
+            );
+            EdgeVerifier::dev_only_unsigned()
+        }
+        _ => anyhow::bail!("auth.edge_secret_file does not match auth.edge_verification"),
+    };
+    let edge_verifier = Arc::new(edge_verifier);
     let internal_secret = read_secret_file(&config.auth.internal_signing_secret_file)?;
     let routing_sql = SqlServerRoutingConfig::with_password_file(
         &config.sql_server.host,
@@ -71,16 +86,11 @@ fn main() -> Result<()> {
     let authenticator: Arc<dyn Authenticator> = match config.auth.authenticator {
         AuthenticatorMode::DevOnlyAllowAll => {
             warn!(
-                "dev_only_allow_all grants a shared principal after edge HMAC verification; not production authentication"
+                "dev_only_allow_all grants a shared principal after edge verification; not production authentication"
             );
             Arc::new(AllowAllAuthenticator)
         }
     };
-    let edge_verifier = Arc::new(EdgeVerifier::with_replay_capacity(
-        edge_secret,
-        config.auth.edge_signature_max_age_ms,
-        config.auth.edge_replay_max_nonces,
-    )?);
     let internal_signer = Arc::new(InternalIdentitySigner::new(
         internal_secret,
         config.auth.internal_identity_ttl_ms,
@@ -139,6 +149,7 @@ fn emit_effective_config(config: &RouterConfig, log_filter_source: &str) {
             "readiness_max_staleness_ms": config.routing.readiness_max_staleness_ms,
             "distinct_table_owners": config.routing.distinct_table_owners,
         },
+        "edge_verification": config.auth.edge_verification,
         "edge_replay_max_nonces": config.auth.edge_replay_max_nonces,
         "upstream": {
             "max_h2_streams": config.upstream.max_h2_streams,

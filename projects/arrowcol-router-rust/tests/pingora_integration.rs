@@ -59,6 +59,7 @@ const FAIL_AFTER_HEADER: &str = "x-test-fail-after";
 const INTERNAL_CONTEXT_HEADER: &str = "x-arrowcol-internal-auth-context";
 const EDGE_SIGNATURE_HEADER: &str = "x-arrowcol-edge-signature";
 const COMPRESSION_ENV: &str = "ARROWCOL_ROUTER_TEST_COMPRESSION";
+const UNSIGNED_EDGE_ENV: &str = "ARROWCOL_ROUTER_PINGORA_UNSIGNED_EDGE";
 
 type ResponseStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
@@ -253,6 +254,74 @@ async fn oat_overload_has_retry_marker_but_missing_pin_is_a_pinning_violation() 
     .await?;
     assert_eq!(absent.code(), Code::FailedPrecondition);
     assert!(absent.metadata().get(NOT_ADMITTED_METADATA_KEY).is_none());
+    child.terminate()?;
+    child.wait(Duration::from_secs(20))?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "multiprocess Pingora unsigned-edge qualification"]
+async fn unsigned_edge_mode_admits_unsigned_flight_but_keeps_metadata_and_identity_checks() -> anyhow::Result<()> {
+    if !cfg!(target_os = "linux") {
+        return Ok(());
+    }
+    let proxy = reserve_address()?;
+    let backend = reserve_address()?;
+    let state = format!("target/pingora-unsigned-edge-{}-{}", std::process::id(), now()?.get());
+    let child_process = Command::new(std::env::current_exe()?)
+        .args(["--ignored", "--exact", "pingora_child_process", "--nocapture"])
+        .env(CHILD_ENV, "1")
+        .env(LISTEN_ENV, proxy.to_string())
+        .env(BACKEND_ENV, backend.to_string())
+        .env(STATE_ENV, &state)
+        .env(UNSIGNED_EDGE_ENV, "1")
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let mut child = ChildGuard {
+        child: Some(child_process),
+        state,
+    };
+    wait_for_port(proxy, Duration::from_secs(15)).await?;
+    wait_for_port(backend, Duration::from_secs(15)).await?;
+    let channel = Endpoint::from_shared(format!("http://{proxy}"))?
+        .connect_timeout(Duration::from_secs(5))
+        .connect()
+        .await?;
+    let unused_signer = EdgeRequestSigner::new(vec![1_u8; 32])?;
+    let nonce = Arc::new(AtomicU64::new(1));
+
+    upload(
+        FlightServiceClient::new(channel.clone()),
+        unused_signer.clone(),
+        Arc::clone(&nonce),
+        4,
+        1024,
+        false,
+        false,
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("unsigned upload was not routed: {error}"))?;
+
+    let Err(missing_metadata) = FlightServiceClient::new(channel.clone())
+        .do_put(Request::new(stream::iter([FlightData::default()])))
+        .await
+    else {
+        panic!("DoPut without routing metadata must be rejected");
+    };
+    assert_eq!(missing_metadata.code(), Code::InvalidArgument);
+
+    let mut forged = Request::new(stream::iter([FlightData::default()]));
+    add_ingest_metadata(&mut forged, &unused_signer, nonce, false, None, None)?;
+    forged
+        .metadata_mut()
+        .insert(INTERNAL_CONTEXT_HEADER, MetadataValue::from_static("forged"));
+    let Err(forgery) = FlightServiceClient::new(channel).do_put(forged).await else {
+        panic!("forged internal identity must be rejected");
+    };
+    assert_eq!(forgery.code(), Code::Unauthenticated);
+
+    assert!(http_get(proxy, "/healthz").await?.contains("\"status\":\"healthy\""));
     child.terminate()?;
     child.wait(Duration::from_secs(20))?;
     Ok(())
@@ -882,10 +951,15 @@ fn run_child() -> anyhow::Result<()> {
 
     let metrics = RouterMetrics::new()?;
     let authenticator: Arc<dyn Authenticator> = Arc::new(AllowAllAuthenticator);
+    let edge_verifier = if std::env::var_os(UNSIGNED_EDGE_ENV).is_some() {
+        EdgeVerifier::dev_only_unsigned()
+    } else {
+        EdgeVerifier::new(vec![1_u8; 32], 30_000)?
+    };
     let router = ProductionRouter::new(
         Arc::clone(&routing),
         authenticator,
-        Arc::new(EdgeVerifier::new(vec![1_u8; 32], 30_000)?),
+        Arc::new(edge_verifier),
         Arc::new(InternalIdentitySigner::new(vec![2_u8; 32], 30_000)?),
         upstream_config(),
         metrics.clone(),
@@ -1151,7 +1225,8 @@ fn test_config(listen: SocketAddr, state_directory: String) -> RouterConfig {
         },
         auth: AuthConfig {
             authenticator: arrowcol_router_rust::AuthenticatorMode::DevOnlyAllowAll,
-            edge_secret_file: "unused-edge".into(),
+            edge_verification: arrowcol_router_rust::EdgeVerificationMode::HmacSha256,
+            edge_secret_file: Some("unused-edge".into()),
             internal_signing_secret_file: "unused-internal".into(),
             edge_signature_max_age_ms: 30_000,
             edge_replay_max_nonces: 65_536,

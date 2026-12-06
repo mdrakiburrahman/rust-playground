@@ -89,10 +89,16 @@ Tag metadata contains a collision-resistant mutable
 structured `latest` metadata only for the default branch. Image targets and
 workflows consume the JSON CLI output.
 
-`image-publish-plan` reads the Nx graph, fails closed unless the five production
-runtime images and retained `hello-world` sample expose the complete image,
+`image-publish-plan` reads the Nx graph, fails closed unless the production
+runtime images, the `arrowcol-sqlserver` infrastructure image and retained
+`hello-world` sample expose the complete image,
 smoke, cached CI build, guarded publish, and manifest contract, then emits the
 GitHub Actions matrix through `GITHUB_OUTPUT`.
+
+An optional `IMAGE_PUBLISH_PROJECT` selects one validated image; unknown names
+fail rather than falling back to the full matrix. The corresponding
+`image_project` and `windows_only` workflow inputs are mutually exclusive;
+leaving both unset preserves the full image matrix.
 
 `registry-manifest` checks the exact remote reference with
 `docker manifest inspect` while suppressing the manifest body.

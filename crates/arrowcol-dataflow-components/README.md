@@ -234,7 +234,7 @@ runs three middles into one gateway.
 
 | Config | Meaning |
 | --- | --- |
-| `endpoint` | Downstream `http://host:port` Flight endpoint. |
+| `endpoint` | Downstream `http://host:port` or `https://host[:port]` Flight endpoint. HTTPS uses HTTP/2 and verifies the chain and host name against the operating system trust store only, loaded when the exporter starts. |
 | `timeout` | Per-RPC deadline for DDL replay and each DoPut (default 30s). |
 | `registration` | `replay_ddl` by default; `shared_catalog` forwards only already-registered contracts, with both collectors configured for the same authority. |
 
