@@ -48,11 +48,11 @@ publish = false\n\n\
 [workspace]\n\n\
 [dependencies]\n\
 arrowcol-sdk-runtime = {{ path = \"../runtime/arrowcol-sdk-runtime\" }}\n\
-arrow-array = \"=58.4.0\"\n\
-arrow-buffer = \"=58.4.0\"\n\
-arrow-flight = {{ version = \"=58.4.0\", default-features = false }}\n\
-arrow-ipc = {{ version = \"=58.4.0\", default-features = false }}\n\
-arrow-schema = \"=58.4.0\"\n\
+arrow-array = \"=59.3.2\"\n\
+arrow-buffer = \"=59.3.2\"\n\
+arrow-flight = {{ version = \"=59.3.2\", default-features = false }}\n\
+arrow-ipc = {{ version = \"=59.3.2\", default-features = false }}\n\
+arrow-schema = \"=59.3.2\"\n\
 futures = \"=0.3.34\"\n\
 prost = \"0.14\"\n\
 serde = {{ version = \"=1.0.229\", features = [\"derive\"] }}\n\
@@ -60,7 +60,7 @@ serde_json = \"=1.0.154\"\n\
 thiserror = \"=2.0.21\"\n\
 tonic = {{ version = \"=0.14.6\", features = [\"transport\"] }}\n\
 [dev-dependencies]\n\
-tokio = {{ version = \"=1.53.2\", features = [\"macros\", \"rt-multi-thread\"] }}\n\n\
+tokio = {{ version = \"=1.54.1\", features = [\"macros\", \"rt-multi-thread\"] }}\n\n\
 [lints.rust]\n\
 unsafe_code = \"forbid\"\n\n\
 [lints.clippy]\n\

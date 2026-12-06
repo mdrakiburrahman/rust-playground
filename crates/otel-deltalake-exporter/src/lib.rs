@@ -498,10 +498,7 @@ mod tests {
         let histogram = RecordBatch::try_from_iter(vec![
             (consts::ID, Arc::new(UInt32Array::from(vec![1])) as ArrayRef),
             (consts::PARENT_ID, Arc::new(UInt16Array::from(vec![0])) as ArrayRef),
-            (
-                consts::HISTOGRAM_COUNT,
-                Arc::new(UInt64Array::from(vec![u64::MAX])) as ArrayRef,
-            ),
+            (consts::COUNT, Arc::new(UInt64Array::from(vec![u64::MAX])) as ArrayRef),
             (consts::HISTOGRAM_BUCKET_COUNTS, Arc::new(counts.finish()) as ArrayRef),
         ])?;
         let fields: arrow::datatypes::Fields = vec![
@@ -606,7 +603,7 @@ mod tests {
         };
         let histogram = read("histogram_data_points")?;
         let count = histogram
-            .column_by_name(consts::HISTOGRAM_COUNT)
+            .column_by_name(consts::COUNT)
             .and_then(|column| column.as_any().downcast_ref::<Decimal128Array>())
             .ok_or_else(|| anyhow::anyhow!("not decimal count"))?;
         assert_eq!(count.value(0), i128::from(u64::MAX));

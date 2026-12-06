@@ -180,14 +180,17 @@ pub fn decode_record_set(records: PdataArrowRecordSet) -> Result<Vec<DecodedArro
         return Err(EnvelopeError::UnsupportedRepresentation(representation.to_string()));
     }
     let legacy_representation = representation == &previous_representation;
-    let (_, _, _, tables) = records.into_parts();
+    let (_, _, _, tables, _) = records.into_parts();
     if tables.is_empty() {
         return Err(EnvelopeError::EmptyRecordSet);
     }
     tables
         .into_iter()
         .map(|table| {
-            let (table_id, schema_id, expected_fingerprint, batch) = table.into_parts();
+            let (table_id, schema_id, expected_fingerprint, batches) = table.into_parts();
+            let Ok([batch]) = <[RecordBatch; 1]>::try_from(batches) else {
+                return Err(EnvelopeError::MultiBatchTable { table_id });
+            };
             let (envelope, client_send_observation) = if legacy_representation {
                 (decode_schema_id(&schema_id)?, None)
             } else {
@@ -298,6 +301,12 @@ pub enum EnvelopeError {
     /// DFE pdata rejected construction.
     #[error("could not construct DFE pdata: {0}")]
     Pdata(String),
+    /// A table carried other than exactly one Arrow batch; Arrowcol pdata keeps one batch per table.
+    #[error("Arrowcol pdata table {table_id} must contain exactly one Arrow batch")]
+    MultiBatchTable {
+        /// Format-local table identifier.
+        table_id: u32,
+    },
 }
 
 #[cfg(test)]

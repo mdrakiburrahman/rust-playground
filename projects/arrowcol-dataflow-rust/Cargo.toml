@@ -10,7 +10,7 @@ description = "DFE-based arbitrary Arrow Flight collector"
 
 [features]
 default = []
-allocator-mimalloc = ["dep:mimalloc"]
+allocator-mimalloc = ["dep:mimalloc", "dfe-host/mimalloc"]
 
 [dependencies]
 mimalloc = { version = "0.1", default-features = false, optional = true }
@@ -22,7 +22,10 @@ tracing-subscriber = { workspace = true, features = ["registry"] }
 serde_json = "1"
 arrowcol-dataflow-components = { path = "../../crates/arrowcol-dataflow-components" }
 arrowcol-tunables = { path = "../../crates/arrowcol-tunables" }
-otel-arrow-dfe = { path = "../../submodules/otel-arrow/rust/otap-dataflow", default-features = false, features = ["durable-buffer", "crypto-ring"] }
+dfe-host = { path = "../../crates/dfe-host", features = ["durable-buffer", "crypto-ring"] }
+core_affinity = "0.8"
+otel-arrow-dfe-config = { path = "../../submodules/otel-arrow/rust/otap-dataflow/crates/config" }
+otel-arrow-dfe-core-nodes = { path = "../../submodules/otel-arrow/rust/otap-dataflow/crates/core-nodes", default-features = false, features = ["durable-buffer"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["thread"] }

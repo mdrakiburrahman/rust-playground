@@ -1,8 +1,6 @@
 # otelcol-rust
 
-A root-workspace collector binary that links `otel-deltalake-exporter` and
-calls the fork's shared `otel-arrow-dfe` startup entry point. The reusable
-Arrow/Delta SDK and adapter live in rust-playground, not in the fork.
+A root-workspace collector binary that links `otel-deltalake-exporter` and runs the engine through the shared [dfe-host](../../crates/dfe-host/README.md) startup library. The engine source is the `submodules/otel-arrow` submodule, which follows the `arrowcol/integration` branch of [ethanmoffat/otel-arrow](https://github.com/ethanmoffat/otel-arrow). The reusable Arrow/Delta SDK and adapter live in rust-playground, not in the fork.
 
 ```bash
 git submodule update --init --recursive
@@ -60,10 +58,10 @@ npx --no-install nx run otelcol-rust:publish
 
 ## Editing the submodule
 
-Initialize the full source and nested proto submodules after cloning or
-switching to this change:
+Initialize the full source and nested proto submodules after cloning or switching to this change. An existing clone whose submodule still fetches from the earlier `mdrakiburrahman/otel-arrow` fork needs the sync first:
 
 ```bash
+git submodule sync --recursive
 git submodule update --init --recursive
 ```
 
@@ -86,13 +84,12 @@ no remote Cargo git dependency bypasses the submodule. After editing, rebuild
 the images you use.
 See [loadtest](../loadtest/README.md) for observing and testing the result.
 
-To inspect and deliberately move to a reviewed upstream commit without
-discarding local work:
+Reviewed states of `arrowcol/integration` are tagged `arrowcol-<yyyymmdd>`; the gitlink currently pins `arrowcol-20261204`. To inspect and deliberately move to a newer tag without discarding local work:
 
 ```bash
-git -C submodules/otel-arrow fetch origin
-git -C submodules/otel-arrow log --oneline --decorate -20 origin/main
-git -C submodules/otel-arrow merge --ff-only <reviewed-commit>
+git -C submodules/otel-arrow fetch origin --tags
+git -C submodules/otel-arrow log --oneline --decorate -20 origin/arrowcol/integration
+git -C submodules/otel-arrow merge --ff-only <reviewed-tag>
 git submodule update --init --recursive
 ```
 

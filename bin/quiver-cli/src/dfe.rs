@@ -163,8 +163,12 @@ impl DfeRecordBundle {
         };
         let records = encode_record_batch(envelope, batch)?;
         let version = records.representation().version();
-        let (_, _, _, mut tables) = records.into_parts();
-        let (table_id, schema_id, _, batch) = tables.pop().context("Arrowcol encoder returned no table")?.into_parts();
+        let (_, _, _, mut tables, _) = records.into_parts();
+        let (table_id, schema_id, _, batches) =
+            tables.pop().context("Arrowcol encoder returned no table")?.into_parts();
+        let Ok([batch]) = <[RecordBatch; 1]>::try_from(batches) else {
+            bail!("Arrowcol encoder returned other than one batch");
+        };
         let metadata = DfeManifest {
             representation: REPRESENTATION.to_owned(),
             major: version.major(),

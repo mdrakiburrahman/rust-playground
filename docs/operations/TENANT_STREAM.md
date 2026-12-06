@@ -2,8 +2,8 @@
 
 `arrow-tenant-stream` is an append-only, historical, single-customer Delta fork.
 It captures an immutable Kernel-validated active-file snapshot, processes that
-snapshot, then follows contiguous committed JSON actions. DataFusion 54.1 uses the
-same Arrow/Parquet 58.x family (58.3 minimum) as Delta Kernel 0.29; there is no second Arrow
+snapshot, then follows contiguous committed JSON actions. DataFusion 55.3 uses the
+same Arrow/Parquet 59.x family (59.3 minimum) as Delta Kernel 0.29; there is no second Arrow
 representation or delta-rs production reader.
 
 The customer predicate is equality on the explicit `customer_id` UTF-8 column.

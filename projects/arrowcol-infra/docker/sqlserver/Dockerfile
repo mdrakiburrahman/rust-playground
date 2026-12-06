@@ -15,7 +15,7 @@ COPY --chmod=0444 sql/bootstrap-databases.sql /opt/arrowcol/sql/bootstrap-databa
 COPY --chmod=0444 migrations/ /opt/arrowcol/migrations/
 COPY --chmod=0444 verification/verify.sql /opt/arrowcol/verification/verify.sql
 
-RUN chown -R mssql:mssql /opt/arrowcol
+RUN chown -R mssql:mssql /opt/arrowcol && chmod -R a=rX /opt/arrowcol
 
 ENTRYPOINT ["/usr/local/bin/sqlserver-secret-entrypoint"]
 CMD ["/opt/mssql/bin/sqlservr"]

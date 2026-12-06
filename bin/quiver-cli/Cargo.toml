@@ -11,8 +11,8 @@ readme = "README.md"
 
 [dependencies]
 anyhow.workspace = true
-arrow = { version = "58.3", default-features = false, features = ["prettyprint", "chrono-tz"] }
-arrow-csv = "58.3"
+arrow = { version = "59.3", default-features = false, features = ["prettyprint", "chrono-tz"] }
+arrow-csv = "59.3"
 arrowcol-catalog = { path = "../../crates/arrowcol-catalog" }
 arrowcol-catalog-client = { path = "../../crates/arrowcol-catalog-client" }
 arrowcol-dataflow-components = { path = "../../crates/arrowcol-dataflow-components" }

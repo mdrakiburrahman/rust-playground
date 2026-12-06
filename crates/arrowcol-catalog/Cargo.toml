@@ -10,8 +10,8 @@ description = "Production catalog and schema-control plane for Arrow collectors"
 readme = "README.md"
 
 [dependencies]
-arrow-ipc = { version = "58.3", default-features = false }
-arrow-schema = { version = "58.3", default-features = false }
+arrow-ipc = { version = "59.3", default-features = false }
+arrow-schema = { version = "59.3", default-features = false }
 arrowcol-protocol = { path = "../arrowcol-protocol" }
 arrowcol-sparksql = { path = "../arrowcol-sparksql" }
 async-trait = "0.1"

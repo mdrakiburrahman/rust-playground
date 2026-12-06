@@ -5,6 +5,7 @@
   "sourceRoot": "projects/arrowcol-dataflow-rust/src",
   "implicitDependencies": [
     "arrowcol-dataflow-components",
+    "dfe-host",
     "arrowcol-infra",
     "arrowcol-catalog-rust"
   ],
