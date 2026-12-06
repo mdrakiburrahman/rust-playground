@@ -22,8 +22,11 @@ COPY --chmod=0444 migrations/ /opt/arrowcol/migrations/
 COPY --chmod=0444 verification/verify.sql /opt/arrowcol/verification/verify.sql
 
 # The upstream file capability prevents exec when the runtime drops ALL capabilities.
+# Newer BuildKit versions also apply COPY's read-only mode to destination directories.
 RUN setcap -r /opt/mssql/bin/sqlservr \
-    && chown -R mssql:mssql /opt/arrowcol
+    && chown -R mssql:mssql /opt/arrowcol \
+    && chmod 0555 /opt/arrowcol /opt/arrowcol/sql \
+        /opt/arrowcol/migrations /opt/arrowcol/verification
 
 ENTRYPOINT ["/usr/local/bin/sqlserver-secret-entrypoint"]
 CMD ["/opt/mssql/bin/sqlservr"]

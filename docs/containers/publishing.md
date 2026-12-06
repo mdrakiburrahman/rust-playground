@@ -34,6 +34,8 @@ entrypoint, `database-bootstrap`, `arrowcol-migrate` and verification SQL. Its
 smoke covers both the default wrapper and UID/GID 10001 with all capabilities
 dropped and privilege escalation disabled. Each mode starts SQL Server, runs
 bootstrap and migrations twice, and runs the integration verification query.
+SQL assets remain mode `0444`; their directories are explicitly mode `0555`
+so non-root traversal does not depend on the BuildKit version.
 
 Each smoke target builds or reuses the local `linux/amd64` `:dev` image and
 validates its embedded configuration and bounded startup/shutdown contract. It
