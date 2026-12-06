@@ -21,7 +21,9 @@ COPY --chmod=0444 sql/bootstrap-databases.sql /opt/arrowcol/sql/bootstrap-databa
 COPY --chmod=0444 migrations/ /opt/arrowcol/migrations/
 COPY --chmod=0444 verification/verify.sql /opt/arrowcol/verification/verify.sql
 
-RUN chown -R mssql:mssql /opt/arrowcol
+# The upstream file capability prevents exec when the runtime drops ALL capabilities.
+RUN setcap -r /opt/mssql/bin/sqlservr \
+    && chown -R mssql:mssql /opt/arrowcol
 
 ENTRYPOINT ["/usr/local/bin/sqlserver-secret-entrypoint"]
 CMD ["/opt/mssql/bin/sqlservr"]
