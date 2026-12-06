@@ -172,9 +172,56 @@ fn configured_ownership(
             }
             sandbox
         }
-        _ => bail!("Azure mode must be stamped or schema-evolution"),
+        _ => bail!("Azure mode must be stamped, schema-evolution or deployment"),
     };
     Ok(sandbox)
+}
+
+/// Authority owned by a long-lived deployment rather than a disposable sandbox.
+#[derive(Clone, Copy)]
+struct Deployment<'a> {
+    subscription: &'a str,
+    group: Option<&'a str>,
+    stamp: Option<&'a str>,
+    storage_account: Option<&'a str>,
+    control_container: Option<&'a str>,
+    workload_identity: bool,
+}
+
+/// Binds subscription, resource group, account and control container, as written
+/// into the control container's `sandboxid` metadata by the deployment.
+fn deployment_ownership(deployment: &Deployment<'_>, account: &str) -> Result<String> {
+    if deployment.stamp.is_some() {
+        bail!("Deployment mode rejects AZURE_STAMP");
+    }
+    if !deployment.workload_identity {
+        bail!("Deployment mode requires AZURE_CLIENT_ID, AZURE_TENANT_ID and AZURE_FEDERATED_TOKEN_FILE");
+    }
+    let subscription = normalized_subscription(deployment.subscription)?;
+    let group = deployment
+        .group
+        .context("Deployment mode requires AZURE_RESOURCE_GROUP")?
+        .to_ascii_lowercase();
+    if !(1..=90).contains(&group.len())
+        || group.ends_with('.')
+        || !group
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'(' | b')'))
+    {
+        bail!("Deployment mode requires a valid AZURE_RESOURCE_GROUP");
+    }
+    if deployment.storage_account != Some(account)
+        || !(3..=24).contains(&account.len())
+        || !account
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+    {
+        bail!("Deployment mode requires AZURE_STORAGE_ACCOUNT to name the table storage account");
+    }
+    let container = deployment
+        .control_container
+        .context("Deployment mode requires AZURE_STORAGE_CHECKPOINT_CONTAINER")?;
+    Ok(format!("deployment/{subscription}/{group}/{account}/{container}"))
 }
 
 fn optional_env(key: &str) -> Result<Option<String>> {
@@ -187,7 +234,8 @@ fn optional_env(key: &str) -> Result<Option<String>> {
 
 impl AzureControlContainer {
     pub(crate) fn new(account: &str, credentials: AzureCredentialProvider) -> Result<Self> {
-        let container = std::env::var("AZURE_STORAGE_CHECKPOINT_CONTAINER").unwrap_or_else(|_| "checkpoints".into());
+        let configured_container = optional_env("AZURE_STORAGE_CHECKPOINT_CONTAINER")?;
+        let container = configured_container.clone().unwrap_or_else(|| "checkpoints".into());
         if account.is_empty()
             || !account.bytes().all(|byte| byte.is_ascii_alphanumeric())
             || container.is_empty()
@@ -218,13 +266,34 @@ impl AzureControlContainer {
         {
             bail!("Schema-evolution mode rejects AKS, ACR and workload identity configuration");
         }
-        let sandbox_id = configured_ownership(
-            &subscription,
-            account,
-            mode.as_deref(),
-            group.as_deref(),
-            stamp.as_deref(),
-        )?;
+        let sandbox_id = if mode.as_deref() == Some("deployment") {
+            let workload_identity = ["AZURE_CLIENT_ID", "AZURE_TENANT_ID", "AZURE_FEDERATED_TOKEN_FILE"]
+                .into_iter()
+                .map(optional_env)
+                .collect::<Result<Vec<_>>>()?
+                .iter()
+                .all(|value| value.as_deref().is_some_and(|value| !value.is_empty()));
+            let storage_account = optional_env("AZURE_STORAGE_ACCOUNT")?;
+            deployment_ownership(
+                &Deployment {
+                    subscription: &subscription,
+                    group: group.as_deref(),
+                    stamp: stamp.as_deref(),
+                    storage_account: storage_account.as_deref(),
+                    control_container: configured_container.as_deref(),
+                    workload_identity,
+                },
+                account,
+            )?
+        } else {
+            configured_ownership(
+                &subscription,
+                account,
+                mode.as_deref(),
+                group.as_deref(),
+                stamp.as_deref(),
+            )?
+        };
         Self::with_endpoint(
             format!("https://{account}.blob.core.windows.net/{container}"),
             sandbox_id,
@@ -660,6 +729,69 @@ mod tests {
             configured_ownership(subscription, &account, Some("schema-evolution"), group, None)?,
             sandbox_identity(subscription, group)?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn deployment_ownership_binds_the_owned_resources_and_requires_workload_identity() -> Result<()> {
+        let valid = Deployment {
+            subscription: "{68FA0545-661C-4152-93F2-FC8AE1C231B8}",
+            group: Some("HybridRelease-RG"),
+            stamp: None,
+            storage_account: Some("hybridarrowcol"),
+            control_container: Some("arrowcol-control"),
+            workload_identity: true,
+        };
+        assert_eq!(
+            deployment_ownership(&valid, "hybridarrowcol")?,
+            "deployment/68fa0545-661c-4152-93f2-fc8ae1c231b8/hybridrelease-rg/hybridarrowcol/arrowcol-control"
+        );
+        assert!(deployment_ownership(&valid, "otheraccount").is_err());
+        for invalid in [
+            Deployment {
+                stamp: Some("1"),
+                ..valid
+            },
+            Deployment {
+                workload_identity: false,
+                ..valid
+            },
+            Deployment { group: None, ..valid },
+            Deployment {
+                group: Some("rg."),
+                ..valid
+            },
+            Deployment {
+                group: Some("rg/../other"),
+                ..valid
+            },
+            Deployment {
+                storage_account: None,
+                ..valid
+            },
+            Deployment {
+                control_container: None,
+                ..valid
+            },
+            Deployment {
+                subscription: "default",
+                ..valid
+            },
+        ] {
+            assert!(deployment_ownership(&invalid, "hybridarrowcol").is_err());
+        }
+        let stamped = deployment_ownership(&valid, "hybridarrowcol")?;
+        let mut metadata = authority("ready-v1");
+        metadata.insert("sandboxid".into(), stamped.clone());
+        assert!(Registry::parse(&metadata, &stamped).is_ok());
+        let other_container = deployment_ownership(
+            &Deployment {
+                control_container: Some("checkpoints"),
+                ..valid
+            },
+            "hybridarrowcol",
+        )?;
+        assert!(Registry::parse(&metadata, &other_container).is_err());
         Ok(())
     }
 

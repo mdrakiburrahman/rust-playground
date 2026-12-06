@@ -46,7 +46,7 @@ thiserror.workspace = true
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tokio-util = "0.7"
-tonic = "0.14"
+tonic = { version = "0.14", features = ["tls-native-roots", "tls-ring"] }
 tracing.workspace = true
 uuid = { version = "1", features = ["v4"] }
 
@@ -55,6 +55,7 @@ flume = "0.12"
 otel-arrow-dfe-core-nodes = { path = "../../submodules/otel-arrow/rust/otap-dataflow/crates/core-nodes", default-features = false, features = ["durable-buffer"] }
 otel-arrow-dfe-engine = { path = "../../submodules/otel-arrow/rust/otap-dataflow/crates/engine", features = ["test-utils"] }
 otel-arrow-dfe-otap = { path = "../../submodules/otel-arrow/rust/otap-dataflow/crates/otap", default-features = false, features = ["crypto-ring", "test-utils"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 tokio = { version = "1", features = ["test-util"] }
 uuid = { version = "1", features = ["v5"] }
 

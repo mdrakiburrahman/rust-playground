@@ -63,6 +63,20 @@ checkpoint share one session. Clean close follows drain; pending or uncertain
 physical operations retain their blocking registration rather than expiring
 through a TTL or being forcibly released.
 
+`ARROWCOL_AZURE_MODE` selects who owns the control container's `sandboxid`:
+
+| Mode | Required environment | `sandboxid` |
+| --- | --- | --- |
+| `stamped` (default) | `AZURE_SUBSCRIPTION_ID`, optional `AZURE_STAMP`; account `arrowcollector<stamp>` in `arrow-collector-rg` | `stamp-<n>` |
+| `schema-evolution` | `AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP=rust-playground-schema-evo[-*]`; no workload identity | 12-hex digest of subscription and group |
+| `deployment` | `AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP`, `AZURE_STORAGE_ACCOUNT` (the table account), `AZURE_STORAGE_CHECKPOINT_CONTAINER`, `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_FEDERATED_TOKEN_FILE`; no `AZURE_STAMP` | `deployment/<subscription>/<lowercase group>/<account>/<container>` |
+
+Deployment mode never falls back to Azure CLI. The deployment creates the
+control container once with `sandboxid`, `resetstate=ready-v1`, a fresh
+`resetgeneration` UUID (also given to writers as `ARROWCOL_RESET_GENERATION`),
+`occupancy=released`, `publisherregistryversion=1` and `publishers={}`. It must
+not rewrite that metadata on redeploy while writers are registered.
+
 Partition stamps come from ArrowCol ingestion time, not an event timestamp in
 the payload. Assign the UTC stamp once and retain it across retry and Quiver
 replay. The loadtest uses minute partitions and explicit `customer_id` in all

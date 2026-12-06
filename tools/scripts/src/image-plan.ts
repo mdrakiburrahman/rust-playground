@@ -25,8 +25,13 @@ export const RETAINED_RUNTIME_IMAGE_PROJECTS = [
   'hello-world',
 ] as const;
 
+export const INFRASTRUCTURE_RUNTIME_IMAGE_PROJECTS = [
+  'arrowcol-sqlserver',
+] as const;
+
 export const PUBLISHED_RUNTIME_IMAGE_PROJECTS = [
   ...PRODUCTION_RUNTIME_IMAGE_PROJECTS,
+  ...INFRASTRUCTURE_RUNTIME_IMAGE_PROJECTS,
   ...RETAINED_RUNTIME_IMAGE_PROJECTS,
 ] as const;
 
@@ -123,7 +128,7 @@ export function createImagePublicationPlan(
       ['dev'],
       `${project}:image tags`,
     );
-    if ((RETAINED_RUNTIME_IMAGE_PROJECTS as readonly string[]).includes(project)) {
+    if (!(PRODUCTION_RUNTIME_IMAGE_PROJECTS as readonly string[]).includes(project)) {
       requireStringArray(
         imageTarget.buildArgs,
         ['VCS_REF={gitSha}'],

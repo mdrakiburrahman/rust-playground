@@ -12,7 +12,8 @@ use arrow_flight::{FlightData, FlightDescriptor};
 use arrowcol_catalog::SchemaVersion;
 use arrowcol_flight::{DdlCompletionMetadata, PutResultMetadata, decode_ddl_completion_metadata};
 use arrowcol_protocol::{
-    ClaimedSchemaFingerprint, ImplementationPool, IngestMetadata, ProtocolVersion, TableIdentity, fingerprint_schema,
+    ClaimedSchemaFingerprint, ImplementationPool, IngestMetadata, ProtocolVersion, SchemaFingerprint, TableIdentity,
+    fingerprint_schema,
 };
 use async_trait::async_trait;
 use futures::{TryStreamExt, stream};
@@ -34,7 +35,7 @@ use otel_arrow_dfe_pdata::PayloadData;
 use prost::Message as _;
 use serde::Deserialize;
 use tonic::metadata::MetadataValue;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::{Code, Request, Status};
 
 use crate::config::{config_error, parse_config};
@@ -52,7 +53,10 @@ const fn default_forward_timeout() -> Duration {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FlightExporterConfig {
-    /// Downstream `http://host:port` Arrow Flight endpoint.
+    /// Downstream `http://host:port` or `https://host[:port]` Arrow Flight endpoint.
+    ///
+    /// HTTPS negotiates HTTP/2 and verifies the certificate chain and host name against the operating system trust
+    /// store only.
     pub endpoint: String,
     /// Per-RPC deadline for DDL replay and batch forwarding.
     #[serde(default = "default_forward_timeout", with = "humantime_serde")]
@@ -78,9 +82,17 @@ impl FlightExporterConfig {
         if self.timeout.is_zero() {
             return Err("arrow_flight exporter timeout must be positive".to_owned());
         }
-        Endpoint::from_shared(self.endpoint.clone())
-            .map(|endpoint| endpoint.connect_timeout(self.timeout).timeout(self.timeout))
-            .map_err(|error| format!("invalid arrow_flight exporter endpoint: {error}"))
+        let endpoint = Endpoint::from_shared(self.endpoint.clone())
+            .map_err(|error| format!("invalid arrow_flight exporter endpoint: {error}"))?
+            .connect_timeout(self.timeout)
+            .timeout(self.timeout);
+        match endpoint.uri().scheme_str() {
+            Some("http") => Ok(endpoint),
+            Some("https") => endpoint
+                .tls_config(ClientTlsConfig::new().with_native_roots())
+                .map_err(|error| format!("invalid arrow_flight exporter TLS configuration: {error}")),
+            _ => Err("arrow_flight exporter endpoint must use http or https".to_owned()),
+        }
     }
 }
 
@@ -143,7 +155,9 @@ impl ArrowFlightExporter {
             })?;
         let mut downstream = None;
         for version in &history {
-            let completion = self.register(client, version.canonical_ddl()).await?;
+            let completion = self
+                .register(client, table, version.canonical_ddl(), version.fingerprint())
+                .await?;
             if completion.schema_fingerprint() != version.fingerprint() {
                 return Err(ExportFailure::Permanent(
                     "downstream catalog schema diverged from the local catalog".to_owned(),
@@ -157,7 +171,9 @@ impl ArrowFlightExporter {
     async fn register(
         &self,
         client: &mut FlightServiceClient<Channel>,
+        table: &TableIdentity,
         ddl: &str,
+        fingerprint: SchemaFingerprint,
     ) -> Result<DdlCompletionMetadata, ExportFailure> {
         let command = CommandStatementUpdate {
             query: ddl.to_owned(),
@@ -172,6 +188,7 @@ impl ArrowFlightExporter {
             flight_descriptor: Some(descriptor),
             ..FlightData::default()
         }]));
+        insert_ingest_metadata(&mut request, table, fingerprint)?;
         request.set_timeout(self.timeout);
         let response = client.do_put(request).await.map_err(status_failure)?;
         let completion = decode_ddl_completion_metadata(response.metadata())
@@ -209,17 +226,7 @@ impl ArrowFlightExporter {
             .await
             .map_err(|error| ExportFailure::Permanent(error.to_string()))?;
         let mut request = Request::new(stream::iter(encoded));
-        let metadata = IngestMetadata::new(
-            ProtocolVersion::CURRENT,
-            ImplementationPool::Dataflow,
-            table.clone(),
-            ClaimedSchemaFingerprint::new(fingerprint_schema(schema.as_ref())),
-        );
-        for (key, value) in metadata.to_ascii_pairs() {
-            let value =
-                MetadataValue::try_from(value.as_str()).map_err(|error| ExportFailure::Permanent(error.to_string()))?;
-            request.metadata_mut().insert(key, value);
-        }
+        insert_ingest_metadata(&mut request, table, expected_fingerprint)?;
         request.set_timeout(self.timeout);
         let mut results = client.do_put(request).await.map_err(status_failure)?.into_inner();
         let mut admitted = false;
@@ -268,6 +275,25 @@ impl ArrowFlightExporter {
             ))
         }
     }
+}
+
+fn insert_ingest_metadata<T>(
+    request: &mut Request<T>,
+    table: &TableIdentity,
+    fingerprint: SchemaFingerprint,
+) -> Result<(), ExportFailure> {
+    let metadata = IngestMetadata::new(
+        ProtocolVersion::CURRENT,
+        ImplementationPool::Dataflow,
+        table.clone(),
+        ClaimedSchemaFingerprint::new(fingerprint),
+    );
+    for (key, value) in metadata.to_ascii_pairs() {
+        let value =
+            MetadataValue::try_from(value.as_str()).map_err(|error| ExportFailure::Permanent(error.to_string()))?;
+        request.metadata_mut().insert(key, value);
+    }
+    Ok(())
 }
 
 fn status_failure(status: Status) -> ExportFailure {
@@ -341,6 +367,8 @@ pub static ARROW_FLIGHT_EXPORTER: ExporterFactory<OtapPdata> = ExporterFactory {
 mod tests {
     #![allow(clippy::expect_used)]
 
+    use std::path::Path;
+    use std::process::Command;
     use std::sync::Mutex;
 
     use anyhow::Result;
@@ -349,10 +377,16 @@ mod tests {
         CatalogControlPlane, CatalogStore, DdlParser, FlightSqlDdlHandler, FlightSqlDdlRequest, MemoryCatalogStore,
     };
     use arrowcol_flight::{ArrowColFlightService, BatchAdmission};
-    use arrowcol_protocol::{CollectorInstanceId, FencingToken, LeaseId, PublicationId};
+    use arrowcol_protocol::{
+        CATALOG_METADATA_KEY, CLAIMED_SCHEMA_FINGERPRINT_METADATA_KEY, CollectorInstanceId, FencingToken,
+        IMPLEMENTATION_POOL_METADATA_KEY, LeaseId, PROTOCOL_VERSION_METADATA_KEY, PublicationId, RawGrpcMetadata,
+        SCHEMA_METADATA_KEY, TABLE_METADATA_KEY,
+    };
     use arrowcol_routing::{LeaseKey, MemoryRoutingStore, RoutingStore};
     use otel_arrow_dfe_pdata::OtapPayload;
     use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::service::InterceptorLayer;
+    use tonic::transport::{Identity, ServerTlsConfig};
 
     use super::*;
     use crate::envelope::encode_record_batch;
@@ -360,6 +394,9 @@ mod tests {
     use crate::receiver::tests::{CaptureSender, ready_collector};
     use crate::receiver::{DfeAdmission, PdataSender, allow_all_authenticator};
     use crate::routing::StoreLeaseResolver;
+
+    const TLS_CHILD_DIR_ENV: &str = "ARROWCOL_FLIGHT_EXPORTER_TLS_CHILD_DIR";
+    const TLS_CHILD_EXPECT_ENV: &str = "ARROWCOL_FLIGHT_EXPORTER_TLS_EXPECT";
 
     struct Downstream {
         endpoint: String,
@@ -369,7 +406,26 @@ mod tests {
         sender: Arc<CaptureSender>,
     }
 
+    /// Mirrors the router, which cannot route any `DoPut`, DDL included, without collector routing metadata.
+    fn require_routing_metadata(request: Request<()>) -> Result<Request<()>, Status> {
+        let value = |key: &str| request.metadata().get(key).and_then(|value| value.to_str().ok());
+        IngestMetadata::parse(RawGrpcMetadata {
+            protocol_version: value(PROTOCOL_VERSION_METADATA_KEY),
+            implementation_pool: value(IMPLEMENTATION_POOL_METADATA_KEY),
+            catalog: value(CATALOG_METADATA_KEY),
+            schema: value(SCHEMA_METADATA_KEY),
+            table: value(TABLE_METADATA_KEY),
+            claimed_schema_fingerprint: value(CLAIMED_SCHEMA_FINGERPRINT_METADATA_KEY),
+        })
+        .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        Ok(request)
+    }
+
     async fn downstream(allow_ddl: bool) -> Result<Downstream> {
+        serve_downstream(allow_ddl, None).await
+    }
+
+    async fn serve_downstream(allow_ddl: bool, tls: Option<Identity>) -> Result<Downstream> {
         let catalog = Arc::new(MemoryCatalogStore::new());
         let control = Arc::new(CatalogControlPlane::new(
             DdlParser::default(),
@@ -407,9 +463,18 @@ mod tests {
             service = service.with_ddl_handler(control as Arc<dyn FlightSqlDdlHandler>);
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let endpoint = format!("http://{}", listener.local_addr()?);
+        let port = listener.local_addr()?.port();
+        let mut server = tonic::transport::Server::builder();
+        let endpoint = match tls {
+            Some(identity) => {
+                server = server.tls_config(ServerTlsConfig::new().identity(identity))?;
+                format!("https://localhost:{port}")
+            }
+            None => format!("http://127.0.0.1:{port}"),
+        };
         drop(tokio::spawn(
-            tonic::transport::Server::builder()
+            server
+                .layer(InterceptorLayer::new(require_routing_metadata))
                 .add_service(service.into_tonic_service())
                 .serve_with_incoming(TcpListenerStream::new(listener)),
         ));
@@ -606,6 +671,75 @@ mod tests {
             downstream.catalog.current_schema(&unknown).await?.is_none(),
             "must not create a missing contract"
         );
+        Ok(())
+    }
+
+    /// Scenario: the downstream presents a self-signed, non-CA leaf for `localhost`, as the public ingress does.
+    /// Guarantees: HTTPS forwarding succeeds only when that leaf is in the OS trust store; an unrelated root fails.
+    #[test]
+    fn https_forwarding_verifies_the_downstream_against_native_roots_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let leaf_key = rcgen::KeyPair::generate()?;
+        let mut leaf = rcgen::CertificateParams::new(vec!["localhost".to_owned()])?;
+        leaf.is_ca = rcgen::IsCa::ExplicitNoCa;
+        leaf.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        std::fs::write(dir.path().join("server.pem"), leaf.self_signed(&leaf_key)?.pem())?;
+        std::fs::write(dir.path().join("server.key"), leaf_key.serialize_pem())?;
+        let unrelated_key = rcgen::KeyPair::generate()?;
+        let unrelated = rcgen::CertificateParams::new(vec!["localhost".to_owned()])?.self_signed(&unrelated_key)?;
+        std::fs::write(dir.path().join("unrelated.pem"), unrelated.pem())?;
+
+        for (trust_file, expect) in [("server.pem", "trusted"), ("unrelated.pem", "untrusted")] {
+            let output = Command::new(std::env::current_exe()?)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "flight_exporter::tests::https_forwarding_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(TLS_CHILD_DIR_ENV, dir.path())
+                .env(TLS_CHILD_EXPECT_ENV, expect)
+                .env("SSL_CERT_FILE", dir.path().join(trust_file))
+                .env_remove("SSL_CERT_DIR")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{expect} child failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "spawned with an isolated SSL_CERT_FILE by https_forwarding_verifies_the_downstream_against_native_roots_only"]
+    async fn https_forwarding_child() -> Result<()> {
+        let Some(dir) = std::env::var_os(TLS_CHILD_DIR_ENV) else {
+            return Ok(());
+        };
+        let dir = Path::new(&dir);
+        let _ = otel_arrow_dfe_otap::crypto::install_crypto_provider();
+        let identity = Identity::from_pem(
+            std::fs::read(dir.join("server.pem"))?,
+            std::fs::read(dir.join("server.key"))?,
+        );
+        let (table, schema) =
+            upstream_table("CREATE TABLE chain.tls.events (id BIGINT NOT NULL, body STRING) USING DELTA").await?;
+        let downstream = serve_downstream(true, Some(identity)).await?;
+        let (mut exporter, mut client) = exporter(&downstream.endpoint)?;
+        let result = exporter
+            .forward(&mut client, &pdata(&table, &schema, vec![1, 2])?)
+            .await;
+        let delivered = downstream.sender.sent.lock().expect("capture lock").len();
+        if std::env::var(TLS_CHILD_EXPECT_ENV)? == "trusted" {
+            result.map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            assert_eq!(delivered, 1);
+        } else {
+            result.expect_err("an untrusted downstream certificate must be rejected");
+            assert_eq!(delivered, 0);
+        }
         Ok(())
     }
 }

@@ -70,6 +70,12 @@ SQL Server pins the amd64 manifest:
 `mcr.microsoft.com/mssql/server:2022-CU27-ubuntu-22.04@sha256:4402d880dd4c34bfa7d8705e56a86cd6c88da80a1f6bbbe741f999e76264a090`.
 Registry retention and host architecture/emulation remain external constraints.
 
+| Published image | Contract |
+| --- | --- |
+| `ghcr.io/mdrakiburrahman/rust-playground/arrowcol-sqlserver` | This Dockerfile; Nx project `arrowcol-sqlserver` (`image`, `image-smoke`, `publish`) |
+| Server secret | `MSSQL_SA_PASSWORD_FILE` (default `/run/secrets/sqlserver_sa_password`) |
+| One-shot jobs | Entrypoints `/usr/local/bin/database-bootstrap` then `/usr/local/bin/arrowcol-migrate`, with `SQLSERVER_HOST`/`SQLSERVER_PORT` and `/run/secrets/{sqlserver_sa_password,arrowcol_app_password,arrowcol_migrator_password}` |
+
 See [DFE collector setup](../arrowcol-dataflow-rust/README.md) and [Azure custody/reset details](../../docs/operations/AZURE_SANDBOX.md).
 
 | Campaign infrastructure | Purpose |

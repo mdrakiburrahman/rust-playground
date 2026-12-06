@@ -10,6 +10,7 @@ import { parse } from 'yaml';
 
 import {
   createImagePublicationPlan,
+  INFRASTRUCTURE_RUNTIME_IMAGE_PROJECTS,
   PRODUCTION_RUNTIME_IMAGE_PROJECTS,
   PUBLISHED_RUNTIME_IMAGE_PROJECTS,
   RETAINED_RUNTIME_IMAGE_PROJECTS,
@@ -20,6 +21,9 @@ const workspace = fileURLToPath(new URL('../../../', import.meta.url));
 function projectPath(project: string): string {
   if (project === 'delta-maintenance' || project === 'arrow-tenant-stream') {
     return `crates/${project}/project.json`;
+  }
+  if (project === 'arrowcol-sqlserver') {
+    return 'projects/arrowcol-infra/docker/sqlserver/project.json';
   }
   return project === 'hello-world'
     ? 'bin/hello-world/project.json'
@@ -52,6 +56,7 @@ test('discovers production images and retains the sample publication', () => {
     'arrow-tenant-stream',
     'kusto-explorer',
   ]);
+  assert.deepEqual(INFRASTRUCTURE_RUNTIME_IMAGE_PROJECTS, ['arrowcol-sqlserver']);
   assert.deepEqual(RETAINED_RUNTIME_IMAGE_PROJECTS, ['hello-world']);
 
   const plan = createImagePublicationPlan(workspaceProjects());
@@ -77,7 +82,7 @@ test('every publication and the retained sample build bind to the Git revision',
     const dockerfile = readFileSync(join(workspace, projectPath(project).replace(/project\.json$/u, 'Dockerfile')), 'utf8');
     assert.match(dockerfile, /^ARG VCS_REF=local$/mu, project);
     assert.match(dockerfile, /org\.opencontainers\.image\.revision="\$\{VCS_REF\}"/u, project);
-    for (const target of project === 'hello-world' ? ['image', 'publish'] : ['publish']) {
+    for (const target of (PRODUCTION_RUNTIME_IMAGE_PROJECTS as readonly string[]).includes(project) ? ['publish'] : ['image', 'publish']) {
       assert.deepEqual(projects[project].targets?.[target]?.options?.buildArgs, ['VCS_REF={gitSha}'], `${project}:${target}`);
       const missing = workspaceProjects();
       delete missing[project].targets![target].options!.buildArgs;
@@ -353,6 +358,7 @@ test('publish workflow discovers, smokes, publishes, and verifies the matrix wit
     assert(paths.has(source), project);
   }
   assert(paths.has('bin/hello-world/**'));
+  assert(paths.has('projects/arrowcol-infra/**'));
   assert(paths.has('crates/**'));
   assert(paths.has('infra/docker/**'));
   assert(paths.has('submodules/otel-arrow'));

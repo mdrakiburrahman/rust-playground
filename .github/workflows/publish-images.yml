@@ -15,7 +15,7 @@ on:
       - projects/loadtest/schemas/sqlserver.sql
       - projects/kusto-explorer/**
       - infra/docker/**
-      - projects/arrowcol-infra/migrations/**
+      - projects/arrowcol-infra/**
       - submodules/otel-arrow
       - submodules/otel-arrow/**
       - Cargo.lock
