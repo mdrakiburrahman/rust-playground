@@ -1,5 +1,8 @@
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
@@ -28,6 +31,7 @@ use otel_arrow_dfe_engine::error::{Error, ReceiverErrorKind, TypedError};
 use otel_arrow_dfe_engine::node::NodeId;
 use otel_arrow_dfe_engine::receiver::ReceiverWrapper;
 use otel_arrow_dfe_engine::shared::receiver;
+use otel_arrow_dfe_engine::tcp_acceptor::{AcceptedTcpStream, TcpAcceptor};
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
 use otel_arrow_dfe_engine::{
     Interests, MessageSourceSharedEffectHandlerExtension, ProducerEffectHandlerExtension, ReceiverFactory,
@@ -36,11 +40,13 @@ use otel_arrow_dfe_otap::OTAP_RECEIVER_FACTORIES;
 use otel_arrow_dfe_otap::pdata::OtapPdata;
 use otel_arrow_dfe_pdata_codec::OtapPayload;
 use serde::Serialize;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
+use tonic::transport::server::{Connected, TcpConnectInfo};
 
 use crate::FlightReceiverConfig;
 use crate::config::{checked_add_millis, config_error, now_unix_millis, parse_config};
@@ -607,16 +613,8 @@ impl receiver::Receiver<OtapPdata> for ArrowFlightReceiver {
             .await
             .map_err(|error| receiver_error(&effect_handler, ReceiverErrorKind::Connect, error))?;
 
-        let flight_listener = effect_handler.tcp_listener(self.config.listening_addr)?;
-        if let Some(actual) = configure_flight_listener(&flight_listener, &self.config.socket)
-            .map_err(|error| receiver_error(&effect_handler, ReceiverErrorKind::Configuration, error))?
-        {
-            eprintln!(
-                "arrowcol_effective_config {}",
-                serde_json::json!({"socket_buffer_effective":actual})
-            );
-        }
-        let admin_listener = effect_handler.tcp_listener(self.config.admin_listening_addr)?;
+        let flight_listener = FlightListener::bind(&effect_handler, &self.config)?;
+        let admin_listener = AdminListener(effect_handler.tcp_acceptor(self.config.admin_listening_addr)?);
         let shutdown = CancellationToken::new();
         let registration_shutdown = shutdown.child_token();
         let registration = tokio::spawn(registration_loop(
@@ -626,44 +624,14 @@ impl receiver::Receiver<OtapPdata> for ArrowFlightReceiver {
             Arc::clone(&self.metrics),
             registration_shutdown,
         ));
-        let flight_shutdown = shutdown.child_token();
-        let socket = self.config.socket.clone();
-        let mut flight = tokio::spawn(async move {
-            let mut reported = false;
-            let incoming = TcpListenerStream::new(flight_listener).map(move |result| {
-                result.and_then(|stream| {
-                    let (stream, actual) = configure_flight_socket(stream, socket.tcp_nodelay)?;
-                    if let Some(actual) = actual
-                        && !reported
-                    {
-                        eprintln!(
-                            "arrowcol_effective_config {}",
-                            serde_json::json!({"socket_effective":{"tcp_nodelay":actual,"scope":"accepted_flight_socket"}})
-                        );
-                        reported = true;
-                    }
-                    Ok(stream)
-                })
-            });
-            Server::builder()
-                .initial_stream_window_size(socket.h2_stream_window_bytes)
-                .initial_connection_window_size(socket.h2_connection_window_bytes)
-                .max_frame_size(socket.h2_max_frame_bytes)
-                .add_service(service.into_tonic_service())
-                .serve_with_incoming_shutdown(incoming, flight_shutdown.cancelled_owned())
-                .await
-        });
-        let admin_shutdown = shutdown.child_token();
+        let mut flight =
+            tokio::spawn(flight_listener.serve(service, self.config.socket.clone(), shutdown.child_token()));
         let admin_state = AdminState {
             metrics: Arc::clone(&self.metrics),
             max_request_bytes: u64::try_from(limits.max_message_bytes).unwrap_or(u64::MAX),
             direct_topology: self.direct_topology,
         };
-        let mut admin = tokio::spawn(async move {
-            axum::serve(admin_listener, admin_router(admin_state))
-                .with_graceful_shutdown(admin_shutdown.cancelled_owned())
-                .await
-        });
+        let mut admin = tokio::spawn(admin_listener.serve(admin_state, shutdown.child_token()));
 
         loop {
             tokio::select! {
@@ -735,6 +703,118 @@ impl receiver::Receiver<OtapPdata> for ArrowFlightReceiver {
     }
 }
 
+/// This core's Flight endpoint.
+enum FlightListener {
+    /// A per-core `SO_REUSEPORT` listener. Linux socket buffer settings go on the listening
+    /// socket, so accepted sockets inherit them before the HTTP/2 handshake.
+    Listener(tokio::net::TcpListener),
+    /// The engine acceptor, which spreads connections across cores where `SO_REUSEPORT` is not
+    /// available (Windows).
+    Acceptor(TcpAcceptor),
+}
+
+impl FlightListener {
+    fn bind(effect_handler: &receiver::EffectHandler<OtapPdata>, config: &FlightReceiverConfig) -> Result<Self, Error> {
+        if cfg!(windows) {
+            return Ok(Self::Acceptor(effect_handler.tcp_acceptor(config.listening_addr)?));
+        }
+        let listener = effect_handler.tcp_listener(config.listening_addr)?;
+        if let Some(actual) = configure_flight_listener(&listener, &config.socket)
+            .map_err(|error| receiver_error(effect_handler, ReceiverErrorKind::Configuration, error))?
+        {
+            eprintln!(
+                "arrowcol_effective_config {}",
+                serde_json::json!({"socket_buffer_effective":actual})
+            );
+        }
+        Ok(Self::Listener(listener))
+    }
+
+    async fn serve(
+        self,
+        service: ArrowColFlightService,
+        socket: arrowcol_tunables::CollectorSocketTunables,
+        shutdown: CancellationToken,
+    ) -> Result<(), tonic::transport::Error> {
+        let mut reported = false;
+        let mut configure = move |stream: &tokio::net::TcpStream| -> std::io::Result<()> {
+            if let Some(actual) = configure_flight_socket(stream, socket.tcp_nodelay)?
+                && !reported
+            {
+                eprintln!(
+                    "arrowcol_effective_config {}",
+                    serde_json::json!({"socket_effective":{"tcp_nodelay":actual,"scope":"accepted_flight_socket"}})
+                );
+                reported = true;
+            }
+            Ok(())
+        };
+        let server = Server::builder()
+            .initial_stream_window_size(socket.h2_stream_window_bytes)
+            .initial_connection_window_size(socket.h2_connection_window_bytes)
+            .max_frame_size(socket.h2_max_frame_bytes)
+            .add_service(service.into_tonic_service());
+        let shutdown = shutdown.cancelled_owned();
+        match self {
+            Self::Listener(listener) => {
+                let incoming = TcpListenerStream::new(listener)
+                    .map(move |result| result.and_then(|stream| configure(&stream).map(|()| stream)));
+                server.serve_with_incoming_shutdown(incoming, shutdown).await
+            }
+            Self::Acceptor(acceptor) => {
+                let incoming = acceptor.map(move |result| {
+                    result.and_then(|stream| configure(stream.get_ref()).map(|()| AcceptedFlightStream(stream)))
+                });
+                server.serve_with_incoming_shutdown(incoming, shutdown).await
+            }
+        }
+    }
+}
+
+/// A Flight connection from the engine acceptor, with the connection info tonic gives a plain
+/// `TcpStream`.
+struct AcceptedFlightStream(AcceptedTcpStream);
+
+impl Connected for AcceptedFlightStream {
+    type ConnectInfo = TcpConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.0.get_ref().connect_info()
+    }
+}
+
+impl AsyncRead for AcceptedFlightStream {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for AcceptedFlightStream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().0).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+    }
+}
+
 fn configure_flight_listener(
     listener: &tokio::net::TcpListener,
     config: &arrowcol_tunables::CollectorSocketTunables,
@@ -783,12 +863,9 @@ fn verify_linux_buffer_size(field: &str, requested: usize, observed: usize) -> R
     Ok(())
 }
 
-fn configure_flight_socket(
-    stream: tokio::net::TcpStream,
-    tcp_nodelay: Option<bool>,
-) -> std::io::Result<(tokio::net::TcpStream, Option<bool>)> {
+fn configure_flight_socket(stream: &tokio::net::TcpStream, tcp_nodelay: Option<bool>) -> std::io::Result<Option<bool>> {
     let Some(requested) = tcp_nodelay else {
-        return Ok((stream, None));
+        return Ok(None);
     };
     stream.set_nodelay(requested)?;
     let actual = stream.nodelay()?;
@@ -797,7 +874,7 @@ fn configure_flight_socket(
             "accepted Flight socket TCP_NODELAY differs from requested value",
         ));
     }
-    Ok((stream, Some(actual)))
+    Ok(Some(actual))
 }
 
 fn correlation_id(call_data: &CallData) -> Option<u64> {
@@ -1036,6 +1113,50 @@ struct AdminState {
     direct_topology: bool,
 }
 
+/// Pause after an admin accept error that does not concern a single connection; axum uses the
+/// same pause for its own `TcpListener`.
+const ADMIN_ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Serves the admin endpoint from this core's engine acceptor. Admin metrics are process-wide, so
+/// whichever core accepts a request can answer it.
+struct AdminListener(TcpAcceptor);
+
+impl AdminListener {
+    async fn serve(self, state: AdminState, shutdown: CancellationToken) -> std::io::Result<()> {
+        axum::serve(self, admin_router(state))
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await
+    }
+}
+
+impl axum::serve::Listener for AdminListener {
+    type Io = AcceptedTcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok(accepted) => return accepted,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                    ) => {}
+                Err(error) => {
+                    tracing::error!(%error, "admin listener could not accept a connection");
+                    tokio::time::sleep(ADMIN_ACCEPT_ERROR_BACKOFF).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
 fn admin_router(state: AdminState) -> Router {
     Router::new()
         .route("/healthz", get(admin_health))
@@ -1255,6 +1376,7 @@ pub(crate) mod tests {
     use arrow_flight::encode::FlightDataEncoderBuilder;
     use arrow_flight::error::FlightError;
     use arrow_flight::flight_descriptor::DescriptorType;
+    use arrow_flight::flight_service_client::FlightServiceClient;
     use arrow_flight::{FlightData, FlightDescriptor};
     use arrow_schema::{DataType, Field, Schema};
     use arrowcol_catalog::{CatalogControlPlane, CatalogStore, DdlParser, FlightSqlDdlHandler, MemoryCatalogStore};
@@ -1268,6 +1390,8 @@ pub(crate) mod tests {
         SubsystemState,
     };
     use futures::{FutureExt, TryStreamExt, stream};
+    use otel_arrow_dfe_engine::tcp_acceptor::{TcpAcceptorRegistry, TcpBalancing, TcpDistribution};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tonic::Request;
     use tonic::metadata::MetadataValue;
 
@@ -1278,14 +1402,11 @@ pub(crate) mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let _client = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
         let (stream, _) = listener.accept().await?;
-        let (stream, observed) = configure_flight_socket(stream, Some(true))?;
-        assert_eq!(observed, Some(true));
+        assert_eq!(configure_flight_socket(&stream, Some(true))?, Some(true));
         assert!(stream.nodelay()?);
-        let (stream, observed) = configure_flight_socket(stream, None)?;
-        assert_eq!(observed, None);
+        assert_eq!(configure_flight_socket(&stream, None)?, None);
         assert!(stream.nodelay()?);
-        let (stream, observed) = configure_flight_socket(stream, Some(false))?;
-        assert_eq!(observed, Some(false));
+        assert_eq!(configure_flight_socket(&stream, Some(false))?, Some(false));
         assert!(!stream.nodelay()?);
         Ok(())
     }
@@ -1319,6 +1440,177 @@ pub(crate) mod tests {
             assert!(error.contains("collector.socket.recv_buffer_bytes"));
             assert!(error.contains("requested 32768 bytes"));
             assert!(error.contains(&format!("observed {observed} bytes")));
+        }
+        Ok(())
+    }
+
+    /// Failure guard for waits on core threads; no test relies on it elapsing.
+    const CORE_DEADLINE: Duration = Duration::from_secs(30);
+
+    /// Scenario: Four cores, each on its own thread with a current-thread runtime, serve one Flight
+    /// address through the engine acceptor with least-active balancing (the Windows path), and 32
+    /// clients each hold their own connection open and send one DoPut over it.
+    /// Guarantees: The receiver's Flight serving path admits every DoPut on the core that accepted
+    /// its connection, and every core serves some of the connections.
+    #[test]
+    fn flight_acceptor_spreads_connections_across_cores() -> Result<()> {
+        const CORES: usize = 4;
+        const CONNECTIONS: usize = 32;
+        let client = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let catalog = Arc::new(MemoryCatalogStore::new());
+        let routing = Arc::new(MemoryRoutingStore::default());
+        let instance_id = CollectorInstanceId::new();
+        let (identity, current) = client.block_on(async {
+            let ddl = CatalogControlPlane::new(DdlParser::default(), Arc::clone(&catalog) as Arc<dyn CatalogStore>)
+                .execute_ddl(arrowcol_catalog::FlightSqlDdlRequest::new(
+                    "CREATE TABLE demo.generated.events (id BIGINT NOT NULL) USING DELTA",
+                ))
+                .await?;
+            routing_lease(&routing, instance_id, ddl.identity()).await?;
+            let current = catalog
+                .current_schema(ddl.identity())
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing schema"))?;
+            anyhow::Ok((ddl.identity().clone(), current))
+        })?;
+        let schema = Arc::new(current.arrow_schema()?);
+        let input = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1_i64])) as ArrayRef],
+        )?;
+
+        let registry = TcpAcceptorRegistry::with_strategy(TcpDistribution::Acceptor, TcpBalancing::LeastActive);
+        let shutdown = CancellationToken::new();
+        let (finished_tx, finished) = std::sync::mpsc::channel();
+        let mut addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        let mut senders = Vec::new();
+        let mut threads = Vec::new();
+        for _ in 0..CORES {
+            let sender = capture_sender();
+            let metrics = Arc::new(RuntimeMetrics::new(instance_id));
+            metrics.configure_receiver(2, 1_000_000_000, 1_000_000, 10_000, 16, 2);
+            metrics.set_catalog_ready(true);
+            metrics.set_registered(true);
+            let admission = DfeAdmission::new(
+                Arc::clone(&sender) as Arc<dyn PdataSender>,
+                Arc::new(StoreLeaseResolver::new(
+                    Arc::clone(&routing) as Arc<dyn RoutingStore>,
+                    instance_id,
+                )),
+                instance_id,
+                "dfe-flight-test",
+                2,
+                metrics,
+            );
+            let service = ArrowColFlightService::new(
+                ImplementationPool::Dataflow,
+                Arc::clone(&catalog) as Arc<dyn CatalogStore>,
+                Arc::new(allow_all_authenticator().map_err(anyhow::Error::msg)?),
+                Arc::new(admission) as Arc<dyn BatchAdmission>,
+                arrowcol_flight::RuntimeLimits::default(),
+            )?;
+            let socket = arrowcol_tunables::CollectorSocketTunables {
+                tcp_nodelay: Some(true),
+                ..Default::default()
+            };
+            let (registry, shutdown, finished_tx) = (registry.clone(), shutdown.clone(), finished_tx.clone());
+            let (registered_tx, registered) = std::sync::mpsc::channel();
+            threads.push(std::thread::spawn(move || {
+                let served = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|runtime| {
+                        runtime.block_on(async {
+                            let acceptor = registry.acceptor(addr)?;
+                            registered_tx.send(acceptor.local_addr()?)?;
+                            FlightListener::Acceptor(acceptor)
+                                .serve(service, socket, shutdown)
+                                .await?;
+                            anyhow::Ok(())
+                        })
+                    });
+                let _ = finished_tx.send(served);
+            }));
+            // Core 0 binds an OS-assigned port; the other cores register with it.
+            addr = registered.recv_timeout(CORE_DEADLINE)?;
+            senders.push(sender);
+        }
+
+        let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))?;
+        client.block_on(async {
+            let mut channels = Vec::with_capacity(CONNECTIONS);
+            for _ in 0..CONNECTIONS {
+                channels.push(endpoint.connect().await?);
+            }
+            for channel in &channels {
+                let request = flight_request(&identity, current.version(), Arc::clone(&schema), vec![input.clone()])
+                    .await?
+                    .map(|data| data.filter_map(|item| item.ok()));
+                let results = FlightServiceClient::new(channel.clone())
+                    .do_put(request)
+                    .await?
+                    .into_inner()
+                    .try_collect::<Vec<_>>()
+                    .await?;
+                assert_eq!(results.len(), 1);
+            }
+            anyhow::Ok(())
+        })?;
+        // Dropping the client runtime closes every client connection, so graceful shutdown can finish.
+        drop(client);
+
+        let served = senders
+            .iter()
+            .map(|sender| sender.sent.lock().expect("capture lock").len())
+            .collect::<Vec<_>>();
+        eprintln!("Flight connections served per core: {served:?}");
+        assert_eq!(served.iter().sum::<usize>(), CONNECTIONS);
+        assert!(
+            served.iter().all(|&count| count > 0),
+            "a core served nothing: {served:?}"
+        );
+        shutdown.cancel();
+        for _ in 0..CORES {
+            finished.recv_timeout(CORE_DEADLINE)??;
+        }
+        for thread in threads {
+            thread.join().map_err(|_| anyhow::anyhow!("core thread panicked"))?;
+        }
+        Ok(())
+    }
+
+    /// Scenario: The admin endpoint is served through the acceptor adapter with each TCP
+    /// distribution: per-core `SO_REUSEPORT` listeners (Linux) and the engine acceptor (Windows).
+    /// Guarantees: A health request over a plain TCP connection gets the admin router's response.
+    #[tokio::test]
+    async fn admin_listener_serves_requests_through_acceptor() -> Result<()> {
+        for distribution in [TcpDistribution::ReusePort, TcpDistribution::Acceptor] {
+            let acceptor = TcpAcceptorRegistry::with_strategy(distribution, TcpBalancing::LeastActive)
+                .acceptor(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+            let addr = acceptor.local_addr()?;
+            let metrics = Arc::new(RuntimeMetrics::new(CollectorInstanceId::new()));
+            metrics.set_healthy(true);
+            let state = AdminState {
+                metrics,
+                max_request_bytes: 4096,
+                direct_topology: false,
+            };
+            let shutdown = CancellationToken::new();
+            let server = tokio::spawn(AdminListener(acceptor).serve(state, shutdown.clone()));
+            let mut connection = tokio::net::TcpStream::connect(addr).await?;
+            connection
+                .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await?;
+            let mut response = String::new();
+            connection.read_to_string(&mut response).await?;
+            assert!(response.starts_with("HTTP/1.1 200 OK"), "{distribution:?}: {response}");
+            assert!(
+                response.ends_with(r#"{"healthy":true}"#),
+                "{distribution:?}: {response}"
+            );
+            shutdown.cancel();
+            server.await??;
         }
         Ok(())
     }
