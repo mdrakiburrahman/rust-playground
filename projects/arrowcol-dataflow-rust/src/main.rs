@@ -3,6 +3,8 @@ use std::rc::Rc;
 
 use arrowcol_dataflow_components as _;
 
+mod wal_readback;
+
 #[cfg(feature = "allocator-mimalloc")]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -48,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     eprintln!("arrowcol_effective_config {build_config}");
-    otel_arrow_dfe::initialize_crypto_provider()?;
+    dfe_host::initialize_crypto_provider()?;
     let metrics = arrowcol_buffer::MetricsGuard::install("arrowcol-dataflow-rust")?;
     otel_arrow_dfe_telemetry::tracing_init::install_auxiliary_layer_factory(|| {
         Box::new(delta_kernel::metrics::ReportGeneratorLayer::new(
@@ -67,9 +69,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hook_error = Rc::clone(&shutdown_error);
     let observed_startup = Rc::new(Cell::new(false));
     let observer_started = Rc::clone(&observed_startup);
-    let result = otel_arrow_dfe::run_with_config_observer_and_shutdown_status(
+    let result = dfe_host::run_with_config_observer_and_shutdown_status(
         move |spec| {
-            arrowcol_dataflow_components::observe_validated_topology(spec)?;
+            let drain_timeout = dfe_host::shutdown_drain_timeout_seconds(spec)?;
+            arrowcol_dataflow_components::observe_validated_topology(spec, drain_timeout.get())?;
+            wal_readback::write_startup_readback(spec)?;
             observer_started.set(true);
             Ok(())
         },

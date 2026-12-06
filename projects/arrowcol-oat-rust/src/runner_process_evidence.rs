@@ -109,7 +109,7 @@ fn is_process_evidence_line(line: &str) -> bool {
         "arrowcol_maintenance_",
         "delta-maintenance ",
         "OAT_CLIENT_",
-        "otel.controller.main::shutdown.signal_received",
+        "dfe-host::shutdown.signal_received",
         "otel.processor.durable_buffer::durable_buffer.shutdown.",
         "otel-arrow-dfe-quiver::quiver.engine.stop",
     ]
@@ -3087,7 +3087,9 @@ mod consumer_startup_projection_tests {
             let yaml = format!(r#"
 version: otel_dataflow/v1
 engine:
-  shutdown_drain_timeout_seconds: ${{env:ARROWCOL_COLLECTOR_SHUTDOWN_DRAIN_TIMEOUT_SECONDS:-60}}
+  custom:
+    dfe_host:
+      shutdown_drain_timeout_seconds: ${{env:ARROWCOL_COLLECTOR_SHUTDOWN_DRAIN_TIMEOUT_SECONDS:-60}}
 policies:
   resources:
     core_allocation:

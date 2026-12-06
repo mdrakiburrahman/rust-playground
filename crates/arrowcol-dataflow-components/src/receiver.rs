@@ -34,7 +34,7 @@ use otel_arrow_dfe_engine::{
 };
 use otel_arrow_dfe_otap::OTAP_RECEIVER_FACTORIES;
 use otel_arrow_dfe_otap::pdata::OtapPdata;
-use otel_arrow_dfe_pdata::OtapPayload;
+use otel_arrow_dfe_pdata_codec::OtapPayload;
 use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_stream::StreamExt;
@@ -1788,8 +1788,8 @@ pub(crate) mod tests {
         let captured = sender.sent.lock().expect("capture lock");
         assert_eq!(captured.len(), 1);
         assert_eq!(
-            captured[0].1.signal_format(),
-            otel_arrow_dfe_config::SignalFormat::PluggableArrowRecords
+            captured[0].1.payload_ref().format(),
+            otel_arrow_dfe_pdata_codec::PdataFormat::PluggableArrow
         );
         Ok(())
     }
@@ -1953,7 +1953,7 @@ pub(crate) mod tests {
             .drain(..)
             .map(|(_, pdata)| {
                 let (_, payload) = pdata.into_parts();
-                let otel_arrow_dfe_pdata::PayloadData::PdataArrowRecords(records) = payload.into_data() else {
+                let Ok(records) = payload.into_pdata_arrow() else {
                     panic!("expected pluggable Arrow records");
                 };
                 crate::decode_record_set(*records)
@@ -2169,7 +2169,7 @@ pub(crate) mod tests {
     impl PdataSender for AckingSender {
         async fn send(&self, correlation_id: u64, pdata: OtapPdata) -> Result<(), PdataSendError> {
             let (_, payload) = pdata.into_parts();
-            let otel_arrow_dfe_pdata::PayloadData::PdataArrowRecords(records) = payload.into_data() else {
+            let Ok(records) = payload.into_pdata_arrow() else {
                 return Err(PdataSendError::Unavailable);
             };
             let decoded = crate::decode_record_set(*records).map_err(|_| PdataSendError::Unavailable)?;

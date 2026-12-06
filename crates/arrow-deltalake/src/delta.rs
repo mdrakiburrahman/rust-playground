@@ -3961,8 +3961,8 @@ impl LayoutReadback {
                 "statistics":statistics,
                 "write_page_header_statistics":properties.write_page_header_statistics(path),
                 "bloom_filter_enabled":bloom.is_some(),
-                "bloom_filter_fpp":bloom.map(|value| value.fpp),
-                "bloom_filter_ndv":bloom.map(|value| value.ndv),
+                "bloom_filter_fpp":bloom.map(|value| value.fpp()),
+                "bloom_filter_ndv":bloom.map(|value| value.ndv()),
                 "data_page_v2_compression_ratio_threshold":properties.column_data_page_v2_compression_ratio_threshold(path),
             }));
         }
@@ -7227,6 +7227,8 @@ fn owned_for_sort(batch: RecordBatch, detach_ratio: usize, kernel: DetachKernel)
     Ok(arrow::compute::take_record_batch(&batch, &indices)?)
 }
 
+// `reserve` after `Vec::new` mirrors Arrow's `take`, whose amortized growth can exceed the exact length.
+#[allow(clippy::reserve_after_initialization)]
 fn bulk_byte_slice<T: arrow::datatypes::ByteArrayType>(
     array: &arrow::array::GenericByteArray<T>,
 ) -> Result<arrow::array::ArrayRef> {
@@ -7237,7 +7239,9 @@ fn bulk_byte_slice<T: arrow::datatypes::ByteArrayType>(
     // Match take's exact Vec capacities: even a rounded allocation can change a budgeted file boundary.
     let mut rebased = Vec::with_capacity(offsets.len());
     rebased.extend(offsets.iter().map(|&offset| offset - first));
-    let values = array.value_data()[first.as_usize()..end].to_vec();
+    let mut values = Vec::new();
+    values.reserve(end - first.as_usize());
+    values.extend_from_slice(&array.value_data()[first.as_usize()..end]);
     Ok(Arc::new(arrow::array::GenericByteArray::<T>::try_new(
         arrow::buffer::OffsetBuffer::new(rebased.into()),
         values.into(),

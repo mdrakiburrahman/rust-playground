@@ -11,6 +11,8 @@ use delta_kernel_default_engine::DefaultEngineBuilder;
 use futures::StreamExt;
 use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::ProjectionMask;
+// Parquet 59 deprecates ParquetObjectReader without a drop-in replacement (apache/arrow-rs#10308).
+#[allow(deprecated)]
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -138,6 +140,7 @@ pub async fn inspect(url: Url, table: String) -> Result<Value> {
             length <= MAX_METADATA_BYTES && u64::from(length) + 8 <= file.bytes,
             "Parquet metadata bound"
         );
+        #[allow(deprecated)]
         let reader = ParquetObjectReader::new(Arc::clone(&store), path.clone()).with_file_size(file.bytes);
         let builder = ParquetRecordBatchStreamBuilder::new(reader).await?;
         ensure!(

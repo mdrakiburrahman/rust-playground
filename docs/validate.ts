@@ -48,6 +48,7 @@ export const DOCUMENTS = [
   'crates/arrowcol-protocol/README.md',
   'crates/arrowcol-routing/README.md',
   'crates/arrowcol-sdk-gen/README.md',
+  'crates/dfe-host/README.md',
   'crates/otel-deltalake-exporter/README.md',
   'tools/libs/arrowcol-sdk-gen/README.md',
   'tools/libs/experiment-kit/README.md',

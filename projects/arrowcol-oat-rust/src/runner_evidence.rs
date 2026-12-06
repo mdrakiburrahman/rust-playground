@@ -3896,9 +3896,10 @@ mod downstream_runner_tests {
 
     #[tokio::test]
     async fn concurrent_downstream_fault_runs_keep_qap_artifacts_isolated() -> Result<()> {
+        // Boxed: two inline run futures exceed the default 2 MiB test-thread stack in debug builds.
         let (unavailable, rejected) = tokio::join!(
-            run_fault(Fault::ObservationUnavailable, crate::config::OatMode::Local),
-            run_fault(Fault::ObservationBindingRejected, crate::config::OatMode::Local),
+            Box::pin(run_fault(Fault::ObservationUnavailable, crate::config::OatMode::Local)),
+            Box::pin(run_fault(Fault::ObservationBindingRejected, crate::config::OatMode::Local)),
         );
         let (unavailable, _) = unavailable?;
         let (rejected, _) = rejected?;

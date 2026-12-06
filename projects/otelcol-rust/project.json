@@ -2,7 +2,7 @@
   "name": "otelcol-rust",
   "$schema": "../../node_modules/nx/schemas/project-schema.json",
   "projectType": "application",
-  "implicitDependencies": ["otel-deltalake-exporter"],
+  "implicitDependencies": ["otel-deltalake-exporter", "dfe-host"],
   "targets": {
     "clean": {
       "executor": "nx:run-commands",

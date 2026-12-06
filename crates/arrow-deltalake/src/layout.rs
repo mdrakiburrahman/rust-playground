@@ -351,7 +351,7 @@ impl LayoutPolicy {
             builder = builder
                 .set_column_bloom_filter_enabled(ColumnPath::from(column.as_str()), true)
                 .set_column_bloom_filter_fpp(ColumnPath::from(column.as_str()), 0.01)
-                .set_column_bloom_filter_ndv(ColumnPath::from(column.as_str()), self.row_group_rows as u64);
+                .set_column_bloom_filter_max_ndv(ColumnPath::from(column.as_str()), self.row_group_rows as u64);
         }
         Ok(builder.build())
     }

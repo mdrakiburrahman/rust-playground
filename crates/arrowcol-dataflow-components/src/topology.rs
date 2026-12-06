@@ -12,16 +12,22 @@ struct DirectCollector {
 
 static STARTUP_TOPOLOGY: OnceLock<Option<DirectCollector>> = OnceLock::new();
 
-/// Records the SDK's accepted startup topology before it starts the controller.
+/// Records the host's accepted startup topology before it starts the controller.
+///
+/// `shutdown_drain_timeout_seconds` is the host's accepted drain budget, reported
+/// with the resolved channel capacity.
 ///
 /// # Errors
 /// Returns an error if called more than once.
-pub fn observe_validated_topology(spec: &OtelDataflowSpec) -> Result<(), &'static str> {
+pub fn observe_validated_topology(
+    spec: &OtelDataflowSpec,
+    shutdown_drain_timeout_seconds: u32,
+) -> Result<(), &'static str> {
     STARTUP_TOPOLOGY
         .set(direct_collector(spec))
         .map_err(|_| "collector topology was already observed")?;
     let mut engine = serde_json::json!({
-        "shutdown_drain_timeout_seconds": spec.engine.shutdown_drain_timeout_seconds.get()
+        "shutdown_drain_timeout_seconds": shutdown_drain_timeout_seconds
     });
     if let Some(capacity) = resolved_channel_capacity(spec) {
         engine["channel_capacity"] = capacity;

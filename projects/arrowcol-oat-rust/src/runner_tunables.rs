@@ -936,14 +936,10 @@ fn role_environment(config: &OatConfig, role: ComponentRole) -> Result<std::coll
 fn validate_collector_pipeline_log_level(pipeline_yaml: &str) -> Result<()> {
     let pipeline: serde_yaml::Value = serde_yaml::from_str(pipeline_yaml)
         .context("parse rendered collector pipeline for logging precedence")?;
-    let mut engine = pipeline
+    let engine = pipeline
         .get("engine")
         .cloned()
         .unwrap_or_else(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
-    // The DFE expands the drain setting's environment placeholder before loading the profile.
-    if let Some(mapping) = engine.as_mapping_mut() {
-        mapping.remove("shutdown_drain_timeout_seconds");
-    }
     let engine: EngineConfig = serde_yaml::from_value(engine)
         .context("parse collector engine settings for logging precedence")?;
     if engine.telemetry.logs.level.is_some() {
@@ -1038,7 +1034,7 @@ fn local_dataflow_overlay(config: &OatConfig, state_dir: &Path, overlay: &mut Va
     collector["command"] = json!([concat!(
         "export ARROWCOL_INSTANCE_KEY=\"oat-$(hostname)\"; ",
         "export ARROWCOL_ADVERTISED_FLIGHT_ENDPOINT=\"$(hostname -i):32010\"; ",
-        "export ARROWCOL_QUIVER_PATH=\"/oat-quiver/$(hostname)\"; ",
+        "export ARROWCOL_WAL_PATH=\"/oat-quiver/$(hostname)\"; ",
         "exec /usr/bin/tini -- /usr/local/bin/arrowcol-dataflow-rust --num-cores \"${LOADTEST_CPUS:-2}\" --config /etc/oat/dataflow.yaml"
     )]);
     let mut volumes = vec![json!({"type":"bind", "source":state_dir.join("dataflow.yaml"),
@@ -2104,9 +2100,9 @@ process.stdout.write(JSON.stringify(await renderRuntime(input, 'workload')));
                 let parsed = OtelDataflowSpec::from_yaml(&value)?;
                 assert_eq!(
                     arrowcol_tunables::MAX_COLLECTOR_SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
-                    otel_arrow_dfe_config::engine::MAX_SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
+                    dfe_host::MAX_SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
                 );
-                let actual = parsed.engine.shutdown_drain_timeout_seconds.get();
+                let actual = dfe_host::shutdown_drain_timeout_seconds(&parsed)?.get();
                 assert_eq!(actual, 240);
                 let line = format!("df_engine_effective_config {}", json!({
                     "engine": {"shutdown_drain_timeout_seconds": actual}

@@ -10,10 +10,10 @@ description = "Reusable Arrow Flight ingress runtime for Arrow collectors"
 readme = "README.md"
 
 [dependencies]
-arrow-array = { version = "58.3", default-features = false }
-arrow-flight = { version = "58.3", default-features = false, features = ["flight-sql"] }
-arrow-ipc = { version = "58.3", default-features = false, features = ["lz4", "zstd"] }
-arrow-schema = { version = "58.3", default-features = false }
+arrow-array = { version = "59.3", default-features = false }
+arrow-flight = { version = "59.3", default-features = false, features = ["flight-sql"] }
+arrow-ipc = { version = "59.3", default-features = false, features = ["lz4", "zstd"] }
+arrow-schema = { version = "59.3", default-features = false }
 arrowcol-catalog = { path = "../arrowcol-catalog" }
 arrowcol-protocol = { path = "../arrowcol-protocol" }
 async-trait = "0.1"

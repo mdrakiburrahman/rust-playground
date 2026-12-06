@@ -1,7 +1,6 @@
 # Arrowcol Dataflow Rust collector
 
-This binary links the DFE-native Arrowcol components and calls the fork's
-standard startup entry point. It ships two declarative pipelines:
+This binary links the DFE-native Arrowcol components and runs the engine through [dfe-host](../../crates/dfe-host/README.md), which owns the CLI, startup validation and the signal-driven drain. It ships two declarative pipelines:
 
 ```text
 config.yaml         Arrow Flight -> bounded DFE channel -> generic Delta exporter
@@ -56,6 +55,8 @@ terminal write is logged and exits nonzero. A startup or validation error
 (for example `IncompatiblePdataWiring`) still records `failed` but is returned
 unchanged as the process error instead of being replaced by the hook. The receiver never declares the
 process stopped while its exporters are still draining.
+
+The first SIGTERM or SIGINT drains every pipeline within `engine.custom.dfe_host.shutdown_drain_timeout_seconds`, which the checked-in profiles read from `ARROWCOL_COLLECTOR_SHUTDOWN_DRAIN_TIMEOUT_SECONDS` (whole seconds, `1..=1500`, default `60`); a second signal exits immediately. Startup reports the accepted budget as `df_engine_effective_config {"engine":{"shutdown_drain_timeout_seconds":60}}`. The Arrowcol startup observer writes a second `df_engine_effective_config` line with the same budget and, for a single fixed pipeline, its resolved channel capacity.
 
 ## Local infrastructure
 
@@ -188,9 +189,9 @@ unchanged and replays unacknowledged ones after a restart. Its settings:
 | `max_in_flight` | `ARROWCOL_WAL_MAX_IN_FLIGHT` | `1000` | Startup-only; maximum downstream bundles in flight |
 | `otlp_handling` | `ARROWCOL_WAL_OTLP_HANDLING` | `pass_through` | Startup-only; `pass_through` or `convert_to_arrow` |
 
-The effective config is emitted to stderr as one compact `arrowcol_wal_effective_config <JSON>` line. It omits the storage path. `durability_class` is derived as `lossy_eviction` when `max_age` is set or `size_cap_policy=drop_oldest`; otherwise a nonzero flush interval is `fsync_batched`, and zero is `durable`. The defaults above retain the durable behavior. A nonzero flush interval can lose acknowledged data not yet fsynced; expiry and `drop_oldest` can discard unconsumed data.
+Before the controller starts, the collector writes the effective settings to stderr as compact `arrowcol_wal_effective_config <JSON>` lines: an `instance` record for each durable buffer on each core it will run on, identified as `<group>:<pipeline>:<node>:<core>`, followed by the `aggregate` of every instance so far. A repeated identity fails startup, and no record includes the storage path. `durability_class` is derived as `lossy_eviction` when `max_age` is set or `size_cap_policy=drop_oldest`; otherwise a nonzero flush interval is `fsync_batched`, and zero is `durable`. The aggregate reports the weakest instance class. The defaults above retain the durable behavior. A nonzero flush interval can lose acknowledged data not yet fsynced; expiry and `drop_oldest` can discard unconsumed data.
 
-The processor does not expose Quiver engine settings for WAL max size, rotated-file count, rotation target, segment target size, or segment stream count. These remain unsupported rather than parsed-but-unused. The processor's supported `max_segment_open_duration` controls time-based finalization, not segment size.
+The processor does not expose Quiver engine settings for WAL max size, rotated-file count, rotation target, segment target size, or segment stream count. Validation rejects them, and any other unknown field, rather than parsing and ignoring them. It also rejects out-of-range runtime controls, for example a zero interval, a `retry_multiplier` outside `1.0..=10.0`, or a `poll_interval` that is not shorter than the 5 s ownership heartbeat. The processor's supported `max_segment_open_duration` controls time-based finalization, not segment size.
 
 Restart recovery depends on a stable identity: run the restarted process with
 the same `registration.instance_key` (`ARROWCOL_INSTANCE_KEY`) and the same

@@ -83,10 +83,10 @@ edition = "2024"
 [workspace]
 [dependencies]
 sdk = { package = ${JSON.stringify(manifest.packages.rust.name)}, path = ${JSON.stringify(join(sdk, 'rust'))} }
-arrow-array = "=58.4.0"
-arrow-flight = { version = "=58.4.0", default-features = false }
-parquet = { version = "=58.4.0", features = ["arrow"] }
-tokio = { version = "=1.53.2", features = ["macros", "rt-multi-thread"] }
+arrow-array = "=59.3.2"
+arrow-flight = { version = "=59.3.2", default-features = false }
+parquet = { version = "=59.3.2", features = ["arrow"] }
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }
 tonic = { version = "=0.14.6", features = ["transport"] }
 serde_json = "=1.0.154"
 `);

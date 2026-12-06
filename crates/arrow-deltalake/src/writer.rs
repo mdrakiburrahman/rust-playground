@@ -391,7 +391,11 @@ impl ColumnOptions {
             set_column_write_page_header_statistics
         );
         setting!(self.bloom_filter_fpp, set_bloom_filter_fpp, set_column_bloom_filter_fpp);
-        setting!(self.bloom_filter_ndv, set_bloom_filter_ndv, set_column_bloom_filter_ndv);
+        setting!(
+            self.bloom_filter_ndv,
+            set_bloom_filter_max_ndv,
+            set_column_bloom_filter_max_ndv
+        );
         setting!(
             self.bloom_filter_enabled,
             set_bloom_filter_enabled,
@@ -689,8 +693,8 @@ impl ParquetWriterConfig {
                 builder = if let Some(bloom) = bloom {
                     builder
                         .set_column_bloom_filter_enabled(path.clone(), true)
-                        .set_column_bloom_filter_fpp(path.clone(), bloom.fpp)
-                        .set_column_bloom_filter_ndv(path, bloom.ndv)
+                        .set_column_bloom_filter_fpp(path.clone(), bloom.fpp())
+                        .set_column_bloom_filter_max_ndv(path, bloom.ndv())
                 } else {
                     builder.set_column_bloom_filter_enabled(path, false)
                 };
@@ -833,8 +837,8 @@ impl ParquetWriterConfig {
             let expected = enabled(column).or_else(|| enabled(&self.defaults));
             verify!(bloom_filter_enabled, expected, Some(bloom.is_some()));
             if expected != Some(false) {
-                verify!(bloom_filter_fpp, requested!(bloom_filter_fpp), bloom.map(|b| b.fpp));
-                verify!(bloom_filter_ndv, requested!(bloom_filter_ndv), bloom.map(|b| b.ndv));
+                verify!(bloom_filter_fpp, requested!(bloom_filter_fpp), bloom.map(|b| b.fpp()));
+                verify!(bloom_filter_ndv, requested!(bloom_filter_ndv), bloom.map(|b| b.ndv()));
             }
         }
         Ok(())

@@ -1311,7 +1311,7 @@ enum GuardSignal {
 #[cfg(test)]
 mod overload_guard_tests {
     use super::*;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const GUARD_MAX_GAP_MS: u64 = crate::config::DEFAULT_GUARD_MAX_SAMPLING_GAP_MS;
     const GUARD_READ_TIMEOUT: Duration = Duration::from_millis(crate::config::DEFAULT_GUARD_READ_TIMEOUT_MS);
@@ -1319,6 +1319,16 @@ mod overload_guard_tests {
     async fn serve_readiness(listener: tokio::net::TcpListener) -> std::io::Result<()> {
         loop {
             let (mut stream, _) = listener.accept().await?;
+            // Read the request first: closing with unread bytes resets the connection before the client sees the response.
+            let mut request = Vec::new();
+            let mut chunk = [0; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = stream.read(&mut chunk).await?;
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..count]);
+            }
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
         }
     }

@@ -305,8 +305,7 @@ docker run --rm --platform linux/amd64 \
   uses.
 - `tools/` - TypeScript CLIs, lifecycle helpers, and the local Nx Docker build
   plugin.
-- `projects/otelcol-rust/` - Nx build/configuration and Docker image for the
-  pinned, editable otel-arrow submodule at `submodules/otel-arrow`.
+- `projects/otelcol-rust/` - Nx build/configuration and Docker image for the pinned, editable otel-arrow submodule at `submodules/otel-arrow` (the `arrowcol/integration` branch of `ethanmoffat/otel-arrow`), started through `crates/dfe-host`.
 - `projects/loadtest/` - Two-service Compose demo and content-verified Delta
   E2E; generated telemetry lives in gitignored `onelake/`.
 - `projects/kusto-explorer/` - Rust (Axum + Leptos) browser KQL workbench,
