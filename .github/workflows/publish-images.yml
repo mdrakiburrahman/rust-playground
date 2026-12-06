@@ -36,6 +36,10 @@ on:
         description: Build and publish only the ArrowCol Windows x64 runtime
         type: boolean
         default: false
+      image_project:
+        description: Publish one runtime image project (empty publishes the full matrix; incompatible with windows_only)
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -46,13 +50,13 @@ concurrency:
 
 jobs:
   arrowcol-windows:
-    if: github.event_name == 'workflow_dispatch' && inputs.windows_only
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_only && !inputs.image_project
     permissions:
       contents: write
     uses: ./.github/workflows/publish-arrowcol-windows.yml
 
   plan:
-    if: github.event_name != 'workflow_dispatch' || inputs.windows_only == false
+    if: github.event_name != 'workflow_dispatch' || inputs.windows_only == false || inputs.image_project != ''
     name: Discover publishable runtime images
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -77,6 +81,9 @@ jobs:
 
       - name: Discover and validate the image matrix
         id: plan
+        env:
+          IMAGE_PUBLISH_PROJECT: ${{ inputs.image_project }}
+          IMAGE_PUBLISH_WINDOWS_ONLY: ${{ inputs.windows_only }}
         run: npx --no-install nx run tools-scripts:image-publish-plan
 
   publish:

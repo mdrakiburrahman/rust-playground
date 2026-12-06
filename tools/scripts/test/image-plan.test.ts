@@ -94,6 +94,28 @@ test('every publication and the retained sample build bind to the Git revision',
   }
 });
 
+test('selects only the requested image without bypassing publication guards', () => {
+  const projects = workspaceProjects();
+  assert.deepEqual(createImagePublicationPlan(projects, 'arrowcol-sqlserver'), [{
+    image: 'arrowcol-sqlserver',
+    manifest: 'target/images/arrowcol-sqlserver-publish.txt',
+    project: 'arrowcol-sqlserver',
+    reference: 'ghcr.io/mdrakiburrahman/rust-playground/arrowcol-sqlserver',
+  }]);
+  delete projects['arrowcol-sqlserver'].targets!.publish.options!.requireCleanWorktree;
+  assert.throws(
+    () => createImagePublicationPlan(projects, 'arrowcol-sqlserver'),
+    /clean-worktree guard/u,
+  );
+});
+
+test('unknown image selection fails instead of publishing the full matrix', () => {
+  assert.throws(
+    () => createImagePublicationPlan(workspaceProjects(), 'missing-image'),
+    /Unknown runtime image project: missing-image/u,
+  );
+});
+
 test('fails closed when a source-built publication is missing or unexpected', () => {
   const missing = workspaceProjects();
   delete missing['arrowcol-router-rust'];
@@ -311,7 +333,7 @@ interface PublishWorkflow {
       paths: string[];
     };
     workflow_dispatch?: {
-      inputs?: Record<string, { type: string; default: boolean }>;
+      inputs?: Record<string, { type: string; default: boolean | string }>;
     };
   };
   permissions?: Record<string, string>;
@@ -372,10 +394,21 @@ test('Windows-only dispatch bypasses the image matrix and invokes the reusable p
   const input = workflow.on.workflow_dispatch?.inputs?.windows_only;
   assert.equal(input?.type, 'boolean');
   assert.equal(input?.default, false);
-  assert.equal(workflow.jobs['arrowcol-windows']?.if, "github.event_name == 'workflow_dispatch' && inputs.windows_only");
+  assert.equal(workflow.jobs['arrowcol-windows']?.if, "github.event_name == 'workflow_dispatch' && inputs.windows_only && !inputs.image_project");
   assert.equal(workflow.jobs['arrowcol-windows']?.uses, './.github/workflows/publish-arrowcol-windows.yml');
   assert.deepEqual(workflow.jobs['arrowcol-windows']?.permissions, { contents: 'write' });
-  assert.equal(workflow.jobs.plan?.if, "github.event_name != 'workflow_dispatch' || inputs.windows_only == false");
+  assert.equal(workflow.jobs.plan?.if, "github.event_name != 'workflow_dispatch' || inputs.windows_only == false || inputs.image_project != ''");
+});
+
+test('single-image dispatch passes selection to the validated planner', () => {
+  const workflow = parse(readFileSync(join(workspace, '.github/workflows/publish-images.yml'), 'utf8')) as PublishWorkflow;
+  const input = workflow.on.workflow_dispatch?.inputs?.image_project;
+  assert.equal(input?.type, 'string');
+  assert.equal(input?.default, '');
+  const plan = workflow.jobs.plan?.steps?.find(step => step.name === 'Discover and validate the image matrix');
+  assert.equal(plan?.env?.IMAGE_PUBLISH_PROJECT, '${{ inputs.image_project }}');
+  assert.equal(plan?.env?.IMAGE_PUBLISH_WINDOWS_ONLY, '${{ inputs.windows_only }}');
+  assert.equal(plan?.run, 'npx --no-install nx run tools-scripts:image-publish-plan');
 });
 
 test('catalog image stays Rust-only with an unprivileged healthchecked runtime', () => {

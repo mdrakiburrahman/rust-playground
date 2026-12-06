@@ -95,6 +95,11 @@ runtime images, the `arrowcol-sqlserver` infrastructure image and retained
 smoke, cached CI build, guarded publish, and manifest contract, then emits the
 GitHub Actions matrix through `GITHUB_OUTPUT`.
 
+An optional `IMAGE_PUBLISH_PROJECT` selects one validated image; unknown names
+fail rather than falling back to the full matrix. The corresponding
+`image_project` and `windows_only` workflow inputs are mutually exclusive;
+leaving both unset preserves the full image matrix.
+
 `registry-manifest` checks the exact remote reference with
 `docker manifest inspect` while suppressing the manifest body.
 
