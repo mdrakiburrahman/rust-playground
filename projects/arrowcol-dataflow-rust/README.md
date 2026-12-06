@@ -12,13 +12,18 @@ config.quiver.yaml  Arrow Flight -> processor:durable_buffer (Quiver) -> generic
 after the durable buffer persisted every batch (see
 [Delivery guarantee](#delivery-guarantee)).
 
-The checked-in defaults use one DFE core. `--num-cores 2` overrides the top-level
-core policy and starts two integrated receiver/exporter workers; do not add
-group/pipeline resource overrides that shadow this CLI setting. Flight and admin
-listeners use SO_REUSEPORT, while registration, pressure and Delta ownership are
-process-shared. Concurrent HTTP/2 streams on one connection stay on one listener;
-use independent client and upstream proxy connections to exercise multiple workers. The isolated
-[OAT runtime](../../docs/experiments/arrowcol-oat/RUNTIME.md) holds CPU limits
+The checked-in defaults use one DFE core. `--num-cores 2` overrides the
+top-level core policy and starts two integrated receiver/exporter workers; do
+not add group/pipeline resource overrides that shadow this CLI setting. On
+Linux, each worker binds its own Flight and admin listeners with SO_REUSEPORT.
+On Windows, which has no SO_REUSEPORT, an engine acceptor hands each new
+connection to the worker with the fewest open connections; [Windows
+runtime](../../docs/architecture/arrowcol-platform/windows-runtime.md#caller-collector-config)
+explains how its .NET supervisor sets the core count. Registration, pressure and
+Delta ownership are process-shared. Concurrent HTTP/2 streams on one connection
+stay on one worker; use independent client and upstream proxy connections to
+exercise multiple workers. The isolated [OAT
+runtime](../../docs/experiments/arrowcol-oat/RUNTIME.md) holds CPU limits
 constant and varies replicas and `--num-cores`, not an unused side deployment.
 
 ## Build and validate
