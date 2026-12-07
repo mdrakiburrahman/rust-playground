@@ -93,6 +93,7 @@ impl GenericDeltaExporter {
             leases: LeaseBinder::new(store, LEASE_VIEW_TTL),
             metrics,
             tables: tokio::sync::Mutex::new(HashMap::new()),
+            untracked_publication_log: std::sync::Mutex::new(LogThrottle::default()),
             #[cfg(test)]
             submission_probe: std::sync::Mutex::new(None),
         });
@@ -155,6 +156,7 @@ impl GenericDeltaExporter {
                 draining: std::sync::atomic::AtomicBool::new(false),
                 metrics,
                 tables: tokio::sync::Mutex::new(HashMap::new()),
+                untracked_publication_log: std::sync::Mutex::new(LogThrottle::default()),
                 submission_probe: std::sync::Mutex::new(None),
             }),
         })
@@ -243,8 +245,34 @@ struct DeltaBackend {
     backlog_capacity: Arc<crate::metrics::PublicationBacklogCapacityGuard>,
     metrics: Arc<RuntimeMetrics>,
     tables: tokio::sync::Mutex<HashMap<arrowcol_protocol::TableIdentity, Arc<TableOwner>>>,
+    untracked_publication_log: std::sync::Mutex<LogThrottle>,
     #[cfg(test)]
     submission_probe: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+}
+
+/// Minimum spacing between reports that accepted publications are no longer tracked in the backlog.
+const UNTRACKED_PUBLICATION_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Folds repeated reports of one persistent condition into a first report and periodic summaries.
+#[derive(Default)]
+struct LogThrottle {
+    last_reported: Option<Instant>,
+    suppressed: u64,
+}
+
+impl LogThrottle {
+    /// Returns the number of reports folded into this one when it is due, or `None` when it stays suppressed.
+    fn admit(&mut self, now: Instant, interval: std::time::Duration) -> Option<u64> {
+        let due = self
+            .last_reported
+            .is_none_or(|last| now.saturating_duration_since(last) >= interval);
+        if !due {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return None;
+        }
+        self.last_reported = Some(now);
+        Some(std::mem::take(&mut self.suppressed))
+    }
 }
 
 impl Drop for DeltaBackend {
@@ -256,6 +284,33 @@ impl Drop for DeltaBackend {
 }
 
 impl DeltaBackend {
+    /// Backlog accounting latches unavailable for the process lifetime, so every later accepted publication fails
+    /// to start tracking. The first report is immediate; the rest are summarised once per interval.
+    fn report_untracked_publication(
+        &self,
+        publication_id: arrowcol_protocol::PublicationId,
+        rows: u64,
+        bytes: u64,
+        error: &str,
+        now: Instant,
+    ) {
+        let suppressed = self
+            .untracked_publication_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .admit(now, UNTRACKED_PUBLICATION_LOG_INTERVAL);
+        if let Some(suppressed_failures) = suppressed {
+            tracing::error!(
+                publication_id = %publication_id,
+                rows,
+                logical_bytes = bytes,
+                error = %error,
+                suppressed_failures,
+                "could not track accepted publication in durable backlog"
+            );
+        }
+    }
+
     async fn owner(&self, decoded: &DecodedArrowBatch) -> Result<Arc<TableOwner>, ExportFailure> {
         let mut tables = self.tables.lock().await;
         if self.draining.load(std::sync::atomic::Ordering::Acquire) {
@@ -425,13 +480,7 @@ impl DeltaBackend {
                 Ok(token) => Some(token),
                 Err(error) => {
                     self.metrics.publication_backlog_mark_unknown();
-                    tracing::error!(
-                        publication_id = %publication_id,
-                        rows,
-                        logical_bytes = bytes,
-                        error = %error,
-                        "could not track accepted publication in durable backlog"
-                    );
+                    self.report_untracked_publication(publication_id, rows, bytes, &error, accepted);
                     None
                 }
             };
@@ -1877,6 +1926,37 @@ mod tests {
     use super::*;
     use crate::envelope::{ArrowcolBatchEnvelope, encode_record_batch};
     use crate::metrics::RuntimeMetrics;
+
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log lock").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl LogCapture {
+        fn lines(&self) -> Vec<String> {
+            String::from_utf8_lossy(&self.0.lock().expect("log lock"))
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+    }
 
     /// Scenario: exporter feedback NACKs a real encoded publication, then optionally ACKs its replay.
     /// Guarantees: production identity decoding permits recovery only after that publication succeeds.
@@ -4490,6 +4570,55 @@ mod tests {
         assert_eq!(backlog(&metrics), 2);
         release(&metrics).settle(Err(&ExportFailure::Permanent("refused".to_owned())));
         assert_eq!(backlog(&metrics), 1);
+    }
+
+    /// Scenario: publication accounting is already unavailable when several publications are accepted and published.
+    /// Guarantees: every publication still reaches Delta, the failure is reported once instead of per batch, and a
+    /// later report after the interval carries the number of reports it replaces.
+    #[tokio::test]
+    async fn unavailable_backlog_accounting_reports_once_per_interval_and_still_publishes() {
+        let directory = tempfile::tempdir().expect("directory");
+        let store = Arc::new(MemoryRoutingStore::default());
+        let holder = CollectorInstanceId::new();
+        let lease = lease(&store, holder).await;
+        let metrics = durable_metrics(holder, Some("test"));
+        let exporter = fast_exporter(directory.path(), &store, &metrics);
+        metrics.publication_backlog_mark_unknown();
+        let logs = LogCapture::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_max_level(tracing::Level::ERROR)
+                .with_ansi(false)
+                .finish(),
+        );
+        for _ in 0..3 {
+            exporter
+                .export(pdata(&lease, lease.fencing_epoch))
+                .await
+                .expect("publication");
+        }
+        let lines = logs.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        for expected in [
+            "could not track accepted publication in durable backlog",
+            "publication backlog accounting unavailable: unknown_outcome",
+            "suppressed_failures=0",
+        ] {
+            assert!(lines[0].contains(expected), "missing {expected}: {}", lines[0]);
+        }
+        assert!(metrics.prometheus().contains("arrowcol_delta_rows_total 6\n"));
+
+        exporter.backend.report_untracked_publication(
+            arrowcol_protocol::PublicationId::new(),
+            2,
+            32,
+            "publication backlog accounting unavailable: unknown_outcome",
+            Instant::now() + UNTRACKED_PUBLICATION_LOG_INTERVAL,
+        );
+        let lines = logs.lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains("suppressed_failures=2"), "{}", lines[1]);
     }
 
     /// Scenario: More batches for an already-open table arrive with the current lease within the view TTL.
