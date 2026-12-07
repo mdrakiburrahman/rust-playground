@@ -103,6 +103,12 @@ leaving both unset preserves the full image matrix.
 `registry-manifest` checks the exact remote reference with
 `docker manifest inspect` while suppressing the manifest body.
 
+`registry.ts current` reads the branch tip through the GitHub REST API
+(`GH_TOKEN`, `contents: read`) and reports `{ branch, gitSha, tip, current }`;
+`--github-output FILE` also appends `current=true|false`. The publish workflow
+runs it in the plan job and again before the first publish step. An unreadable
+or malformed tip fails the command, so publication fails closed.
+
 `registry-public` is deliberately read-only. GitHub's REST Packages API can
 inspect package visibility but does not provide a visibility mutation
 operation. A public package returns a `public` JSON result. A private package

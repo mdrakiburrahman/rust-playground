@@ -83,9 +83,12 @@ gh workflow run publish-images.yml --ref <branch> -f image_project=arrowcol-sqls
 The optional `image_project` must name a validated runtime image project.
 Unknown names fail without publishing; combining it with `windows_only=true`
 also fails. Leaving both inputs unset preserves the full image matrix and its
-existing tag policy. Each matrix job is serialized per ref and image, so a newer
-run supersedes an in-flight publication of only that image; a single-image
-dispatch never cancels the other images of a full publication.
+existing tag policy. Each matrix job is serialized per ref and image and is
+never cancelled mid-flight. A revision that is no longer the ref tip is skipped
+before it can enter that queue and is checked again immediately before the
+first publish step, so a superseded in-flight build finishes without writing a
+tag and mutable tags only advance to the current tip. A single-image dispatch
+does not affect the other images of a full publication.
 
 ## Authenticate to GHCR
 

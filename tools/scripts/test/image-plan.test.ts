@@ -318,6 +318,7 @@ interface PublishWorkflow {
     };
     if?: string;
     needs?: string;
+    outputs?: Record<string, string>;
     uses?: string;
     permissions?: Record<string, string>;
     strategy?: {
@@ -325,6 +326,7 @@ interface PublishWorkflow {
       matrix?: string;
     };
     steps?: Array<{
+      id?: string;
       if?: string;
       env?: Record<string, string>;
       name?: string;
@@ -353,7 +355,7 @@ test('publish workflow discovers, smokes, publishes, and verifies the matrix wit
   assert.deepEqual(workflow.permissions, { contents: 'read' });
   assert.equal(workflow.concurrency, undefined);
   assert.equal(workflow.jobs.publish?.concurrency?.group, 'publish-image-${{ github.ref }}-${{ matrix.project }}');
-  assert.equal(workflow.jobs.publish?.concurrency?.['cancel-in-progress'], true);
+  assert.equal(workflow.jobs.publish?.concurrency?.['cancel-in-progress'], false);
   assert.equal(workflow.jobs.publish?.needs, 'plan');
   assert.equal(workflow.jobs.publish?.permissions?.contents, 'read');
   assert.equal(workflow.jobs.publish?.permissions?.packages, 'write');
@@ -393,6 +395,31 @@ test('publish workflow discovers, smokes, publishes, and verifies the matrix wit
   assert(paths.has('submodules/otel-arrow/**'));
   assert(paths.has('tools/libs/rust-playground-build/**'));
   assert(paths.has('tools/scripts/**'));
+});
+
+test('a superseded revision neither enters the publish group nor advances any tag', () => {
+  const workflow = parse(readFileSync(join(workspace, '.github/workflows/publish-images.yml'), 'utf8')) as PublishWorkflow;
+  const current = "steps.revision.outputs.current == 'true'";
+  const checkCommand = /registry\.ts current --github-output "\$GITHUB_OUTPUT"/u;
+
+  const planSteps = workflow.jobs.plan?.steps ?? [];
+  assert.equal(workflow.jobs.plan?.outputs?.current, '${{ steps.revision.outputs.current }}');
+  assert.match(planSteps.find(step => step.id === 'revision')?.run ?? '', checkCommand);
+  assert.equal(workflow.jobs.publish?.if, "needs.plan.outputs.current == 'true'");
+
+  const steps = workflow.jobs.publish?.steps ?? [];
+  const check = steps.findIndex(step => step.id === 'revision');
+  assert.match(steps[check]?.run ?? '', checkCommand);
+  const effects = steps
+    .map((step, index) => ({ index, step }))
+    .filter(({ step }) => /:publish(?::main)?"|registry-manifest|publication manifest mismatch/u.test(step.run ?? ''));
+  assert.equal(effects.length, 6);
+  for (const { index, step } of effects) {
+    const label = step.name ?? `step ${index}`;
+    assert(index > check, label);
+    assert(step.if?.includes(current), label);
+  }
+  assert.equal(steps.find(step => step.name === 'Skip publication of a superseded revision')?.if, "steps.revision.outputs.current != 'true'");
 });
 
 test('Windows-only dispatch bypasses the image matrix and invokes the reusable publisher', () => {
@@ -450,7 +477,7 @@ test('runtime image publication is main-only and keeps the normal tag contract',
   assert.deepEqual(workflow.on.push.branches, ['main']);
   assert(!('pull_request' in workflow.on));
   assert(!('pull_request_target' in workflow.on));
-  assert.equal(workflow.jobs.publish?.if, undefined);
+  assert.equal(workflow.jobs.publish?.if, "needs.plan.outputs.current == 'true'");
   const steps = workflow.jobs.publish?.steps ?? [];
   const byName = (name: string) => {
     const step = steps.find(step => step.name === name);
@@ -458,10 +485,11 @@ test('runtime image publication is main-only and keeps the normal tag contract',
     return step;
   };
   assert(!steps.some(step => step.name === 'Publish immutable preview SHA only'));
-  assert.equal(byName('Publish branch and SHA tags').if, "github.ref != 'refs/heads/main'");
-  assert.equal(byName('Publish branch, SHA, and latest tags').if, "github.ref == 'refs/heads/main'");
-  assert.equal(byName('Verify latest manifest').if, "github.ref == 'refs/heads/main'");
-  assert.equal(byName('Verify branch manifest').if, undefined);
+  const current = "steps.revision.outputs.current == 'true'";
+  assert.equal(byName('Publish branch and SHA tags').if, `${current} && github.ref != 'refs/heads/main'`);
+  assert.equal(byName('Publish branch, SHA, and latest tags').if, `${current} && github.ref == 'refs/heads/main'`);
+  assert.equal(byName('Verify latest manifest').if, `${current} && github.ref == 'refs/heads/main'`);
+  assert.equal(byName('Verify branch manifest').if, current);
   const metadata = byName('Resolve branch and immutable tags');
   assert.equal(metadata.env?.REGISTRY_PREVIEW, undefined);
   assert.doesNotMatch(metadata.run ?? '', /REGISTRY_PREVIEW/u);
