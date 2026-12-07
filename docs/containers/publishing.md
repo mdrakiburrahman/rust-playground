@@ -31,8 +31,11 @@ manifests.
 `arrowcol-sqlserver` is an infrastructure image, not a Rust production image.
 It wraps the pinned SQL Server 2022 base with the `arrowcol-infra` secret-file
 entrypoint, `database-bootstrap`, `arrowcol-migrate` and verification SQL. Its
-smoke starts SQL Server, runs bootstrap and migrations twice as one-shot
-containers, and runs the integration verification query.
+smoke covers both the default wrapper and UID/GID 10001 with all capabilities
+dropped and privilege escalation disabled. Each mode starts SQL Server, runs
+bootstrap and migrations twice, and runs the integration verification query.
+SQL assets remain mode `0444`; their directories are explicitly mode `0555`
+so non-root traversal does not depend on the BuildKit version.
 
 Each smoke target builds or reuses the local `linux/amd64` `:dev` image and
 validates its embedded configuration and bounded startup/shutdown contract. It
@@ -70,6 +73,25 @@ Published runtime tags are:
 Push-triggered runtime image publication is main-only. An explicit manual
 dispatch uses the selected ref; on `main`, the workflow publishes the branch,
 immutable SHA, and `latest` tags.
+
+To publish only the SQL image through the same build, smoke and manifest gates:
+
+```bash
+gh workflow run publish-images.yml --ref <branch> -f image_project=arrowcol-sqlserver
+```
+
+The optional `image_project` must name a validated runtime image project.
+Unknown names fail without publishing; combining it with `windows_only=true`
+also fails. Leaving both inputs unset preserves the full image matrix and its
+existing tag policy. Each matrix job is serialized per ref and image and is
+never cancelled mid-flight. Waiting jobs queue (`queue: max`, up to 100)
+instead of replacing one another, so a stale job that enters the group late
+cannot displace a newer pending one. A revision that is no longer the ref tip
+is skipped before it can enter that queue and is checked again immediately
+before the first publish step, so a superseded in-flight or queued build
+finishes without writing a tag and mutable tags only advance to the current
+tip. A single-image dispatch
+does not affect the other images of a full publication.
 
 ## Authenticate to GHCR
 

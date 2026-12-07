@@ -7,6 +7,7 @@ import {
   createRegistryTagMetadata,
   encodePackageName,
   inspectPackageVisibility,
+  inspectRevisionCurrency,
   loginToRegistry,
   RegistryCommandError,
   resolveExecutionEnvironment,
@@ -439,6 +440,95 @@ test('paginates package lookup without interpolating the package into a query', 
   assert.equal(result.status, 'needs-ui-change');
   assert.match(runner.calls[1]?.args[1] ?? '', /page=2$/u);
   runner.assertComplete();
+});
+
+const olderSha = 'a'.repeat(40);
+const newerSha = 'b'.repeat(40);
+
+const refJson = (sha: string): string =>
+  JSON.stringify({ object: { sha, type: 'commit' }, ref: 'refs/heads/main' });
+
+test('reports a revision as current only while it is the branch tip', () => {
+  const runner = new FakeRunner([
+    success(refJson(olderSha)),
+    success(refJson(olderSha)),
+  ]);
+  const input = {
+    branch: 'refs/heads/feature/arrowcol',
+    gitSha: olderSha.toUpperCase(),
+    repository: 'octocat/rust-playground',
+  };
+
+  assert.deepEqual(inspectRevisionCurrency(input, runner), {
+    branch: 'feature/arrowcol',
+    current: true,
+    gitSha: olderSha,
+    tip: olderSha,
+  });
+  assert.deepEqual(runner.calls[0]?.args.slice(0, 2), [
+    'api',
+    'repos/octocat/rust-playground/git/ref/heads/feature/arrowcol',
+  ]);
+  assert.equal(
+    inspectRevisionCurrency({ ...input, gitSha: newerSha }, runner).current,
+    false,
+  );
+  runner.assertComplete();
+});
+
+test('a plan that finishes after a newer push observes its revision as superseded', () => {
+  let tip = olderSha;
+  const runner: CommandRunner = {
+    run: () => success(refJson(tip)),
+  };
+  const input = { branch: 'main', repository: 'octocat/rust-playground' };
+
+  assert.equal(
+    inspectRevisionCurrency({ ...input, gitSha: olderSha }, runner).current,
+    true,
+  );
+  tip = newerSha;
+  const lateOlderPlan = inspectRevisionCurrency(
+    { ...input, gitSha: olderSha },
+    runner,
+  );
+  const newerPlan = inspectRevisionCurrency(
+    { ...input, gitSha: newerSha },
+    runner,
+  );
+
+  assert.deepEqual(
+    [lateOlderPlan.current, lateOlderPlan.tip, newerPlan.current],
+    [false, newerSha, true],
+  );
+});
+
+test('fails closed when the branch tip cannot be established', () => {
+  const input = {
+    branch: 'main',
+    gitSha: olderSha,
+    repository: 'octocat/rust-playground',
+  };
+  const unreadable = [
+    { exitCode: 1, stderr: 'HTTP 404', stdout: '' },
+    success('not json'),
+    success(JSON.stringify({ object: {} })),
+    success(refJson('abc123')),
+  ];
+  for (const result of unreadable) {
+    assert.throws(
+      () => inspectRevisionCurrency(input, new FakeRunner([result])),
+      RegistryCommandError,
+    );
+  }
+  assert.throws(
+    () =>
+      inspectRevisionCurrency(
+        { ...input, repository: 'rust-playground' },
+        new FakeRunner([]),
+      ),
+    /expected owner\/repository/u,
+  );
 });
 
 test('resolves explicit and detected execution environments', () => {
