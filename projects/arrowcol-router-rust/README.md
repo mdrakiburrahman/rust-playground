@@ -115,10 +115,10 @@ authentication. No production authenticator is implemented.
 | `dev_only_unsigned` | must be omitted | Unsigned requests accepted; logs a startup warning |
 
 `dev_only_unsigned` is an explicit sandbox opt-in for a sender without edge
-credentials. It still requires POST `application/grpc`, rejects externally
-supplied `x-arrowcol-internal-auth-*` headers, validates routing and control
+credentials. It still requires POST `application/grpc`, rejects every externally
+supplied `x-arrowcol-internal-auth-*` header, validates routing and control
 metadata, and signs the internal identity with `auth.internal_signing_secret_file`.
-It is not authentication.
+That identity carries auth method `unauthenticated`. It is not authentication.
 
 After authentication the router strips edge proof and signs a bounded serialized `AuthContext` for the
 collector:

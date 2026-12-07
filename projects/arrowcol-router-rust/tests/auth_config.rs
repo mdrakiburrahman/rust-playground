@@ -1,4 +1,4 @@
-use arrowcol_protocol::UnixMillis;
+use arrowcol_protocol::{AuthMethod, UnixMillis};
 use arrowcol_router_rust::{
     AllowAllAuthenticator, AuthFailureKind, Authenticator, EDGE_SIGNATURE_HEADER, EdgeRequestSigner,
     EdgeVerificationMode, EdgeVerifier, ExternalRequest, INTERNAL_AUTH_CONTEXT_HEADER, InternalIdentitySigner,
@@ -130,11 +130,13 @@ async fn allow_all_identity_is_signed_with_a_bounded_expiry() {
             &ExternalRequest {
                 method: Method::GET,
                 path: "/arrow.flight.protocol.FlightService/DoPut".to_owned(),
+                edge_assertion_verified: true,
             },
             now(200_000),
         )
         .await
         .unwrap_or_else(|error| panic!("allow-all authentication failed: {error}"));
+    assert_eq!(context.method(), AuthMethod::WorkloadIdentity);
     let signer = InternalIdentitySigner::new(vec![9_u8; 32], 30_000)
         .unwrap_or_else(|error| panic!("create internal signer: {error}"));
     let signed = signer
@@ -236,18 +238,41 @@ fn edge_verification_defaults_to_hmac_and_unsigned_mode_is_explicit() -> anyhow:
 #[test]
 fn unsigned_edge_verifier_admits_unsigned_requests_but_rejects_forged_internal_identity() {
     let verifier = EdgeVerifier::dev_only_unsigned();
+    assert!(!verifier.verifies_edge_assertion());
     let path = "/arrow.flight.protocol.FlightService/DoPut";
     for _ in 0..2 {
         verifier
             .verify(&Method::POST, path, &request_headers(), now(100_000))
             .unwrap_or_else(|error| panic!("unsigned request must pass: {error}"));
     }
-    let mut forged = request_headers();
-    forged.insert(INTERNAL_AUTH_CONTEXT_HEADER, HeaderValue::from_static("forged"));
-    let Err(forgery) = verifier.verify(&Method::POST, path, &forged, now(100_001)) else {
-        panic!("external internal-identity injection must fail");
-    };
-    assert_eq!(forgery.kind(), AuthFailureKind::ForgedInternalIdentity);
+    for forged_header in [
+        INTERNAL_AUTH_CONTEXT_HEADER,
+        "x-arrowcol-internal-auth-method",
+        "x-arrowcol-internal-auth-future",
+    ] {
+        let mut forged = request_headers();
+        forged.insert(forged_header, HeaderValue::from_static("forged"));
+        let Err(forgery) = verifier.verify(&Method::POST, path, &forged, now(100_001)) else {
+            panic!("external internal-identity injection must fail for {forged_header}");
+        };
+        assert_eq!(forgery.kind(), AuthFailureKind::ForgedInternalIdentity);
+    }
+}
+
+#[tokio::test]
+async fn unsigned_edge_requests_are_not_reported_as_validated_workload_identity() {
+    let context = AllowAllAuthenticator
+        .authenticate(
+            &ExternalRequest {
+                method: Method::POST,
+                path: "/arrow.flight.protocol.FlightService/DoPut".to_owned(),
+                edge_assertion_verified: false,
+            },
+            now(100_000),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("allow-all authentication failed: {error}"));
+    assert_eq!(context.method(), AuthMethod::Unauthenticated);
 }
 
 #[test]

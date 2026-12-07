@@ -44,10 +44,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: publish-images-${{ github.ref }}${{ inputs.windows_only && '-windows-only' || '' }}
-  cancel-in-progress: ${{ !inputs.windows_only }}
-
 jobs:
   arrowcol-windows:
     if: github.event_name == 'workflow_dispatch' && inputs.windows_only && !inputs.image_project
@@ -94,6 +90,9 @@ jobs:
     permissions:
       contents: read
       packages: write
+    concurrency:
+      group: publish-image-${{ github.ref }}-${{ matrix.project }}
+      cancel-in-progress: true
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}

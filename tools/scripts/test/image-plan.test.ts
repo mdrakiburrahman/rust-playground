@@ -312,6 +312,10 @@ interface PublishWorkflow {
     group?: string;
   };
   jobs: Record<string, {
+    concurrency?: {
+      'cancel-in-progress'?: boolean | string;
+      group?: string;
+    };
     if?: string;
     needs?: string;
     uses?: string;
@@ -347,7 +351,9 @@ test('publish workflow discovers, smokes, publishes, and verifies the matrix wit
     ),
   ) as PublishWorkflow;
   assert.deepEqual(workflow.permissions, { contents: 'read' });
-  assert.equal(workflow.concurrency?.['cancel-in-progress'], '${{ !inputs.windows_only }}');
+  assert.equal(workflow.concurrency, undefined);
+  assert.equal(workflow.jobs.publish?.concurrency?.group, 'publish-image-${{ github.ref }}-${{ matrix.project }}');
+  assert.equal(workflow.jobs.publish?.concurrency?.['cancel-in-progress'], true);
   assert.equal(workflow.jobs.publish?.needs, 'plan');
   assert.equal(workflow.jobs.publish?.permissions?.contents, 'read');
   assert.equal(workflow.jobs.publish?.permissions?.packages, 'write');

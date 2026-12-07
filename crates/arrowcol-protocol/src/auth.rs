@@ -138,6 +138,8 @@ pub enum AuthMethod {
     MutualTls,
     /// A workload identity assertion was validated.
     WorkloadIdentity,
+    /// No credential was validated; the request was admitted by a development-only unsigned edge.
+    Unauthenticated,
 }
 
 /// An authenticated subject and its bounded authorization scopes.

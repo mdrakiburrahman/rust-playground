@@ -95,6 +95,7 @@ impl ProductionRouter {
                 &ExternalRequest {
                     method: request.method.clone(),
                     path: request.uri.path().to_owned(),
+                    edge_assertion_verified: self.edge_verifier.verifies_edge_assertion(),
                 },
                 now,
             )

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -56,7 +57,7 @@ pub struct FlightExporterConfig {
     /// Downstream `http://host:port` or `https://host[:port]` Arrow Flight endpoint.
     ///
     /// HTTPS negotiates HTTP/2 and verifies the certificate chain and host name against the operating system trust
-    /// store only.
+    /// store only; a process that sets `SSL_CERT_FILE` or `SSL_CERT_DIR` is rejected at startup.
     pub endpoint: String,
     /// Per-RPC deadline for DDL replay and batch forwarding.
     #[serde(default = "default_forward_timeout", with = "humantime_serde")]
@@ -79,6 +80,13 @@ pub enum ForwardRegistration {
 
 impl FlightExporterConfig {
     fn endpoint(&self) -> Result<Endpoint, String> {
+        self.build_endpoint(|| {
+            reject_trust_store_overrides(|name| std::env::var_os(name))?;
+            Ok(ClientTlsConfig::new().with_native_roots())
+        })
+    }
+
+    fn build_endpoint(&self, https: impl FnOnce() -> Result<ClientTlsConfig, String>) -> Result<Endpoint, String> {
         if self.timeout.is_zero() {
             return Err("arrow_flight exporter timeout must be positive".to_owned());
         }
@@ -89,10 +97,24 @@ impl FlightExporterConfig {
         match endpoint.uri().scheme_str() {
             Some("http") => Ok(endpoint),
             Some("https") => endpoint
-                .tls_config(ClientTlsConfig::new().with_native_roots())
+                .tls_config(https()?)
                 .map_err(|error| format!("invalid arrow_flight exporter TLS configuration: {error}")),
             _ => Err("arrow_flight exporter endpoint must use http or https".to_owned()),
         }
+    }
+}
+
+/// Process variables that make the native-roots loader replace the operating system trust store.
+const TRUST_STORE_OVERRIDES: [&str; 2] = ["SSL_CERT_FILE", "SSL_CERT_DIR"];
+
+/// Keeps the HTTPS contract of trusting the operating system store only: the loader honours these variables on every
+/// platform, so a process that sets one is rejected instead of silently trusting different roots.
+fn reject_trust_store_overrides(var: impl Fn(&str) -> Option<OsString>) -> Result<(), String> {
+    match TRUST_STORE_OVERRIDES.into_iter().find(|name| var(name).is_some()) {
+        Some(name) => Err(format!(
+            "arrow_flight exporter https endpoints trust the operating system certificate store only; unset {name}"
+        )),
+        None => Ok(()),
     }
 }
 
@@ -105,8 +127,9 @@ const FAILURE_WARN_INTERVAL: Duration = Duration::from_secs(60);
 enum FailureOrigin {
     /// The client could not complete the exchange: DNS, connect, TLS, deadline or stream reset.
     Transport,
-    /// The downstream answered with a gRPC status.
-    Server,
+    /// A gRPC status without an underlying error. It may come from the downstream or from the local client stack, so
+    /// it is not attributed to either.
+    Rpc,
     /// Decided locally, such as a missing local catalog or an inconsistent acknowledgement.
     Local,
 }
@@ -115,7 +138,7 @@ impl FailureOrigin {
     const fn label(self) -> &'static str {
         match self {
             Self::Transport => "transport",
-            Self::Server => "server",
+            Self::Rpc => "rpc",
             Self::Local => "local",
         }
     }
@@ -187,7 +210,7 @@ impl FailureWarnings {
             grpc_code = %failure.code.map_or_else(|| "none".to_owned(), |code| format!("{code:?}")),
             consecutive_failures = self.consecutive,
             suppressed_failures = self.suppressed,
-            "arrow_flight forwarding failed; the batch was not delivered"
+            "arrow_flight forwarding failed; delivery was not confirmed"
         );
         self.suppressed = 0;
         self.last_warned = Some(now);
@@ -219,14 +242,17 @@ pub struct ArrowFlightExporter {
 
 impl ArrowFlightExporter {
     fn new(config: &FlightExporterConfig) -> Result<Self, String> {
-        let endpoint = config.endpoint()?;
-        Ok(Self {
+        Ok(Self::with_endpoint(config, config.endpoint()?))
+    }
+
+    fn with_endpoint(config: &FlightExporterConfig, endpoint: Endpoint) -> Self {
+        Self {
             warnings: FailureWarnings::new(&endpoint),
             endpoint,
             timeout: config.timeout,
             registration: config.registration,
             downstream_versions: HashMap::new(),
-        })
+        }
     }
 
     /// Reports the outcome of one forwarded batch and hands the feedback layer the unchanged failure.
@@ -437,7 +463,7 @@ fn status_failure(status: Status) -> ForwardFailure {
     let origin = if std::error::Error::source(&status).is_some() {
         FailureOrigin::Transport
     } else {
-        FailureOrigin::Server
+        FailureOrigin::Rpc
     };
     let message = format!("downstream Flight {:?}: {}", code, status.message());
     let failure = match code {
@@ -510,8 +536,6 @@ pub static ARROW_FLIGHT_EXPORTER: ExporterFactory<OtapPdata> = ExporterFactory {
 mod tests {
     #![allow(clippy::expect_used)]
 
-    use std::path::Path;
-    use std::process::Command;
     use std::sync::Mutex;
 
     use anyhow::Result;
@@ -537,9 +561,6 @@ mod tests {
     use crate::receiver::tests::{CaptureSender, ready_collector};
     use crate::receiver::{DfeAdmission, PdataSender, allow_all_authenticator};
     use crate::routing::StoreLeaseResolver;
-
-    const TLS_CHILD_DIR_ENV: &str = "ARROWCOL_FLIGHT_EXPORTER_TLS_CHILD_DIR";
-    const TLS_CHILD_EXPECT_ENV: &str = "ARROWCOL_FLIGHT_EXPORTER_TLS_EXPECT";
 
     struct Downstream {
         endpoint: String,
@@ -770,7 +791,7 @@ mod tests {
         let lines = logs.lines();
         assert_eq!(lines.len(), 2, "{lines:?}");
         for expected in [
-            "class=\"server\"",
+            "class=\"rpc\"",
             "grpc_code=PermissionDenied",
             "consecutive_failures=3",
             "suppressed_failures=1",
@@ -958,71 +979,65 @@ mod tests {
     }
 
     /// Scenario: the downstream presents a self-signed, non-CA leaf for `localhost`, as the public ingress does.
-    /// Guarantees: HTTPS forwarding succeeds only when that leaf is in the OS trust store; an unrelated root fails.
-    #[test]
-    fn https_forwarding_verifies_the_downstream_against_native_roots_only() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+    /// Guarantees: HTTPS forwarding succeeds only when that leaf is a trust anchor; an unrelated one is rejected.
+    #[tokio::test]
+    async fn https_forwarding_verifies_the_downstream_certificate() -> Result<()> {
+        let _ = otel_arrow_dfe_otap::crypto::install_crypto_provider();
         let leaf_key = rcgen::KeyPair::generate()?;
         let mut leaf = rcgen::CertificateParams::new(vec!["localhost".to_owned()])?;
         leaf.is_ca = rcgen::IsCa::ExplicitNoCa;
         leaf.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-        std::fs::write(dir.path().join("server.pem"), leaf.self_signed(&leaf_key)?.pem())?;
-        std::fs::write(dir.path().join("server.key"), leaf_key.serialize_pem())?;
+        let leaf_pem = leaf.self_signed(&leaf_key)?.pem();
         let unrelated_key = rcgen::KeyPair::generate()?;
-        let unrelated = rcgen::CertificateParams::new(vec!["localhost".to_owned()])?.self_signed(&unrelated_key)?;
-        std::fs::write(dir.path().join("unrelated.pem"), unrelated.pem())?;
+        let unrelated_pem = rcgen::CertificateParams::new(vec!["localhost".to_owned()])?
+            .self_signed(&unrelated_key)?
+            .pem();
+        let (table, schema) =
+            upstream_table("CREATE TABLE chain.tls.events (id BIGINT NOT NULL, body STRING) USING DELTA").await?;
 
-        for (trust_file, expect) in [("server.pem", "trusted"), ("unrelated.pem", "untrusted")] {
-            let output = Command::new(std::env::current_exe()?)
-                .args([
-                    "--ignored",
-                    "--exact",
-                    "flight_exporter::tests::https_forwarding_child",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(TLS_CHILD_DIR_ENV, dir.path())
-                .env(TLS_CHILD_EXPECT_ENV, expect)
-                .env("SSL_CERT_FILE", dir.path().join(trust_file))
-                .env_remove("SSL_CERT_DIR")
-                .output()?;
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{expect} child failed:\n{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        for (trusted_pem, expect_delivery) in [(&leaf_pem, true), (&unrelated_pem, false)] {
+            let downstream = serve_downstream(
+                true,
+                Some(Identity::from_pem(leaf_pem.clone(), leaf_key.serialize_pem())),
+            )
+            .await?;
+            let config = FlightExporterConfig {
+                endpoint: downstream.endpoint.clone(),
+                timeout: Duration::from_secs(10),
+                registration: ForwardRegistration::ReplayDdl,
+            };
+            let endpoint = config
+                .build_endpoint(|| {
+                    Ok(ClientTlsConfig::new().ca_certificate(tonic::transport::Certificate::from_pem(trusted_pem)))
+                })
+                .map_err(anyhow::Error::msg)?;
+            let mut exporter = ArrowFlightExporter::with_endpoint(&config, endpoint);
+            let mut client = FlightServiceClient::new(exporter.endpoint.connect_lazy());
+            let result = exporter
+                .forward(&mut client, &pdata(&table, &schema, vec![1, 2])?)
+                .await;
+            let delivered = downstream.sender.sent.lock().expect("capture lock").len();
+            if expect_delivery {
+                result.map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                assert_eq!(delivered, 1);
+            } else {
+                result.expect_err("an untrusted downstream certificate must be rejected");
+                assert_eq!(delivered, 0);
+            }
         }
         Ok(())
     }
 
-    #[tokio::test]
-    #[ignore = "spawned with an isolated SSL_CERT_FILE by https_forwarding_verifies_the_downstream_against_native_roots_only"]
-    async fn https_forwarding_child() -> Result<()> {
-        let Some(dir) = std::env::var_os(TLS_CHILD_DIR_ENV) else {
-            return Ok(());
-        };
-        let dir = Path::new(&dir);
-        let _ = otel_arrow_dfe_otap::crypto::install_crypto_provider();
-        let identity = Identity::from_pem(
-            std::fs::read(dir.join("server.pem"))?,
-            std::fs::read(dir.join("server.key"))?,
-        );
-        let (table, schema) =
-            upstream_table("CREATE TABLE chain.tls.events (id BIGINT NOT NULL, body STRING) USING DELTA").await?;
-        let downstream = serve_downstream(true, Some(identity)).await?;
-        let (mut exporter, mut client) = exporter(&downstream.endpoint)?;
-        let result = exporter
-            .forward(&mut client, &pdata(&table, &schema, vec![1, 2])?)
-            .await;
-        let delivered = downstream.sender.sent.lock().expect("capture lock").len();
-        if std::env::var(TLS_CHILD_EXPECT_ENV)? == "trusted" {
-            result.map_err(|error| anyhow::anyhow!(error.to_string()))?;
-            assert_eq!(delivered, 1);
-        } else {
-            result.expect_err("an untrusted downstream certificate must be rejected");
-            assert_eq!(delivered, 0);
+    /// Scenario: the process environment redirects the native-roots loader to a different trust source.
+    /// Guarantees: HTTPS startup is refused for either variable without echoing its value.
+    #[test]
+    fn https_endpoint_rejects_trust_store_overrides() {
+        reject_trust_store_overrides(|_| None).expect("an unmodified environment is accepted");
+        for name in TRUST_STORE_OVERRIDES {
+            let error = reject_trust_store_overrides(|var| (var == name).then(|| OsString::from("/private/trust")))
+                .expect_err("an override must be rejected");
+            assert!(error.contains(name), "{error}");
+            assert!(!error.contains("/private/trust"), "{error}");
         }
-        Ok(())
     }
 }
