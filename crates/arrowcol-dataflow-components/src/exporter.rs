@@ -835,8 +835,10 @@ impl BatchCompletion {
 
 impl Drop for BatchCompletion {
     fn drop(&mut self) {
-        // An admission not committed by now was refused or abandoned and the sender retries it. A failed
-        // release has already marked accounting unknown, which later admissions report once per interval.
+        // An admission not committed by now was refused or abandoned, so it leaves the backlog without settling
+        // bytes. A replay is a new admission that an explicit sender or durable buffer may submit; none is
+        // guaranteed. A failed release has already marked accounting unknown, which later admissions report
+        // once per interval.
         if let Some(token) = self.backlog_token.take() {
             let _ = self.metrics.publication_backlog_release(token);
         }
@@ -1608,7 +1610,7 @@ impl GroupPublisher<'_> {
                 }
             }
             // The commit was refused before it reached the log; each batch releases its admission when
-            // it completes, and the sender replays it.
+            // it completes, and any explicit or durable-buffer replay is a new admission.
             Err(ExportFailure::Fenced(_)) => {}
             Err(error) => {
                 self.metrics.publication_backlog_mark_unknown();
@@ -1732,7 +1734,7 @@ pub(crate) enum ExportFailure {
     Permanent(String),
     #[error("{0}")]
     Transient(String),
-    /// Every commit of the publish was refused before it reached the Delta log because lease ownership moved; the sender replays it.
+    /// Every commit of the publish was refused before it reached the Delta log because lease ownership moved; an explicit sender or durable buffer may replay it, a best-effort sender does not.
     #[error("{0}")]
     Fenced(String),
     #[error("{0}")]

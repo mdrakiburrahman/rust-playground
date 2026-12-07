@@ -1675,9 +1675,10 @@ impl RuntimeMetrics {
 
     /// Closes one queue admission that was refused without a durable commit.
     ///
-    /// The sender retries a refused batch, so the cohort leaves the backlog with its last open
-    /// admission and settles no bytes; the replay is a new admission. Use this only when the
-    /// refusal is reported to the sender. An uncertain outcome must call
+    /// The cohort leaves the backlog with its last open admission and settles no bytes. An explicit
+    /// sender or durable buffer may replay a refused batch as a new admission; a best-effort
+    /// sender never does. Use this only when the refusal is reported to the sender. An uncertain
+    /// outcome must call
     /// `publication_backlog_mark_unknown` instead. Unknown tokens or previous accounting loss
     /// return an error and leave the cohort unknown.
     ///
@@ -3177,7 +3178,7 @@ mod tests {
         assert_eq!(snapshot.oldest_age, Some(Duration::ZERO));
     }
 
-    /// Scenario: Every admission of a publication is refused before any commit and the sender replays it.
+    /// Scenario: Every admission of a publication is refused before any commit and an explicit replay follows.
     /// Guarantees: The cohort leaves the backlog with its last released admission, frees its capacity, and a
     /// replay starts a fresh cohort whose stale token cannot settle it.
     #[test]
