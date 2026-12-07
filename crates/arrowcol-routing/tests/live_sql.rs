@@ -8,7 +8,7 @@ use arrowcol_protocol::{
     TableName, UnixMillis,
 };
 use arrowcol_routing::{
-    CollectorRegistration, CollectorState, LeaseCas, LeaseClaim, LeaseKey, LeaseState, LeaseSuccession,
+    CollectorRegistration, CollectorState, LeaseCas, LeaseClaim, LeaseKey, LeaseRenewal, LeaseState, LeaseSuccession,
     RichPressureSnapshot, RouteSource, RoutingEngine, RoutingError, RoutingErrorKind, RoutingPolicy, RoutingStore,
     SqlServerRoutingConfig, SqlServerRoutingStore, SubsystemState, TablePressure,
 };
@@ -864,6 +864,138 @@ async fn live_sql_hands_crashed_holder_lease_to_same_key_restart() -> anyhow::Re
         add(now, 10_000)?,
     )
     .await
+}
+
+/// Scenario: SQL Server renews an active lease while concurrent, stale,
+/// non-extending, expired, and draining renewals arrive for the same table.
+/// Guarantees: exactly one concurrent renewal commits, the lease keeps its ID,
+/// holder, epoch, and issue time while version, renewal time, and expiry
+/// advance, and every other request conflicts without mutating the SQL row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the live arrowcol-infra SQL Server"]
+async fn live_sql_renewal_extends_active_lease_and_rejects_invalid_requests() -> anyhow::Result<()> {
+    if std::env::var("ARROWCOL_SQLSERVER_TEST").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let _isolation = LIVE_ROUTING_CASE.lock().await;
+    let store = Arc::new(SqlServerRoutingStore::new(sql_config()?));
+    let now = now()?;
+    let holder = CollectorInstanceId::new();
+    let table = TableIdentity::new(
+        CatalogName::new("telemetry")?,
+        SchemaName::new("live")?,
+        TableName::new(format!("renewal_{}", &Uuid::new_v4().simple().to_string()[..12]))?,
+    );
+    let key = LeaseKey::new(ImplementationPool::Dataflow, table.clone());
+    let result: anyhow::Result<()> = async {
+        store
+            .register_collector(&live_registration(
+                holder,
+                format!("live-renewal-{}", Uuid::new_v4().simple()),
+                51_201,
+                subtract(now, 10_000)?,
+                add(now, 600_000)?,
+            )?)
+            .await?;
+        store
+            .publish_pressure(&snapshot(holder, subtract(now, 9_500)?, 500, 0, None)?)
+            .await?;
+        let initial = store
+            .claim_lease(&LeaseClaim {
+                key: key.clone(),
+                candidate_instance_id: holder,
+                now_unix_ms: subtract(now, 9_000)?,
+                expires_at_unix_ms: add(now, 60_000)?,
+                minimum_snapshot_at_unix_ms: subtract(now, 24_000)?,
+                distinct_table_owners: false,
+            })
+            .await?;
+        let renewal = |lease: &arrowcol_routing::RoutingLease, at: UnixMillis, expires: UnixMillis| LeaseRenewal {
+            key: key.clone(),
+            expected_version: lease.lease_version,
+            now_unix_ms: at,
+            expires_at_unix_ms: expires,
+        };
+        let stored = || async { store.load_view(now).await.map(|view| view.leases.get(&key).cloned()) };
+
+        let mut attempts = tokio::task::JoinSet::new();
+        for extension in [120_000, 130_000, 140_000, 150_000] {
+            let store = Arc::clone(&store);
+            let request = renewal(&initial, now, add(now, extension)?);
+            attempts.spawn(async move { store.renew_lease(&request).await });
+        }
+        let mut winners = Vec::new();
+        while let Some(attempt) = attempts.join_next().await {
+            match attempt? {
+                Ok(renewed) => winners.push(renewed),
+                Err(error) => anyhow::ensure!(
+                    error.kind() == RoutingErrorKind::Conflict,
+                    "concurrent renewal failed unexpectedly: {error}"
+                ),
+            }
+        }
+        anyhow::ensure!(
+            winners.len() == 1,
+            "expected one concurrent renewal winner: {winners:?}"
+        );
+        let renewed = winners.remove(0);
+        anyhow::ensure!(
+            renewed.lease_id == initial.lease_id
+                && renewed.holder_instance_id == holder
+                && renewed.fencing_epoch == initial.fencing_epoch
+                && renewed.issued_at_unix_ms == initial.issued_at_unix_ms
+                && renewed.state == LeaseState::Active
+                && renewed.lease_version == initial.lease_version + 1
+                && renewed.renewed_at_unix_ms == now
+                && renewed.expires_at_unix_ms > initial.expires_at_unix_ms,
+            "SQL renewal did not preserve the lease lineage: {renewed:?}"
+        );
+        anyhow::ensure!(
+            stored().await? == Some(renewed.clone()),
+            "SQL row differs from the renewal result"
+        );
+
+        let expired_at = renewed.expires_at_unix_ms;
+        let rejected = [
+            renewal(&initial, now, add(expired_at, 1_000)?),
+            renewal(&renewed, now, renewed.expires_at_unix_ms),
+            renewal(&renewed, now, subtract(renewed.expires_at_unix_ms, 1)?),
+            renewal(&renewed, expired_at, add(expired_at, 60_000)?),
+        ];
+        for request in rejected {
+            let outcome = store.renew_lease(&request).await;
+            anyhow::ensure!(
+                outcome.as_ref().err().map(RoutingError::kind) == Some(RoutingErrorKind::Conflict),
+                "invalid renewal did not conflict: {request:?} -> {outcome:?}"
+            );
+            anyhow::ensure!(
+                stored().await? == Some(renewed.clone()),
+                "rejected renewal mutated the SQL lease: {request:?}"
+            );
+        }
+
+        let draining = store
+            .begin_lease_drain(&LeaseCas {
+                key: key.clone(),
+                expected_version: renewed.lease_version,
+                now_unix_ms: now,
+            })
+            .await?;
+        let outcome = store
+            .renew_lease(&renewal(&draining, now, add(renewed.expires_at_unix_ms, 60_000)?))
+            .await;
+        anyhow::ensure!(
+            outcome.as_ref().err().map(RoutingError::kind) == Some(RoutingErrorKind::Conflict),
+            "draining lease was renewed: {outcome:?}"
+        );
+        anyhow::ensure!(
+            stored().await? == Some(draining),
+            "rejected draining renewal mutated the SQL lease"
+        );
+        Ok(())
+    }
+    .await;
+    finish_fixture(&store, result, &[holder], &table, add(now, 10_000)?).await
 }
 
 /// Scenario: SQL Server sees the dataflow multi-core shutdown race: several

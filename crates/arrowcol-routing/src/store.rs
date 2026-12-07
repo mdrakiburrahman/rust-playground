@@ -34,6 +34,37 @@ pub struct LeaseCas {
     pub now_unix_ms: UnixMillis,
 }
 
+/// Compare-and-set request to extend an active lease without changing its
+/// lineage, holder, or fencing epoch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LeaseRenewal {
+    /// Ownership key.
+    pub key: LeaseKey,
+    /// Expected logical version.
+    pub expected_version: u64,
+    /// Mutation time.
+    pub now_unix_ms: UnixMillis,
+    /// New exclusive expiry; must be later than the current expiry.
+    pub expires_at_unix_ms: UnixMillis,
+}
+
+impl LeaseRenewal {
+    /// Validates request bounds before any persistence access.
+    ///
+    /// # Errors
+    ///
+    /// Returns invalid configuration when the renewed lease window is empty.
+    pub fn validate(&self) -> RoutingResult<()> {
+        if self.expires_at_unix_ms <= self.now_unix_ms {
+            return Err(RoutingError::new(
+                RoutingErrorKind::InvalidConfiguration,
+                "routing lease expiry must be later than renewal",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Compare-and-set request to transfer a fully drained lease.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LeaseTransfer {
@@ -162,6 +193,14 @@ pub trait RoutingStore: Send + Sync {
 
     /// Returns whether any unexpired run pin protects this table lease from transfer.
     async fn has_active_run_table_pin(&self, key: &LeaseKey, now: UnixMillis) -> RoutingResult<bool>;
+
+    /// Atomically extends an unexpired active lease for its current holder.
+    ///
+    /// The lease ID, holder, and fencing epoch are preserved, so work admitted
+    /// under the lease and run-table pins remain valid. A missing, draining,
+    /// expired, concurrently changed, or non-extended lease returns
+    /// [`RoutingErrorKind::Conflict`] without mutation.
+    async fn renew_lease(&self, request: &LeaseRenewal) -> RoutingResult<RoutingLease>;
 
     /// Atomically changes an active lease to draining.
     async fn begin_lease_drain(&self, request: &LeaseCas) -> RoutingResult<RoutingLease>;

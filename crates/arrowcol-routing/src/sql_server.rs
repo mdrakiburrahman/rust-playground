@@ -15,7 +15,7 @@ use tiberius::{IsolationLevel, Query, Row};
 use uuid::Uuid;
 
 use crate::{
-    CollectorRecord, CollectorRegistration, CollectorState, LeaseCas, LeaseClaim, LeaseKey, LeaseState,
+    CollectorRecord, CollectorRegistration, CollectorState, LeaseCas, LeaseClaim, LeaseKey, LeaseRenewal, LeaseState,
     LeaseSuccession, LeaseTransfer, RichPressureSnapshot, RoutingError, RoutingErrorKind, RoutingLease, RoutingResult,
     RoutingStore, RoutingView, RunTablePin, SubsystemState,
 };
@@ -407,6 +407,11 @@ impl RoutingStore for SqlServerRoutingStore {
             retry_deadlock(|| self.inner.has_active_run_table_pin(key, now)),
         )
         .await
+    }
+
+    async fn renew_lease(&self, request: &LeaseRenewal) -> RoutingResult<RoutingLease> {
+        self.record_operation("renew_lease", retry_deadlock(|| self.inner.renew_lease(request)))
+            .await
     }
 
     async fn begin_lease_drain(&self, request: &LeaseCas) -> RoutingResult<RoutingLease> {
@@ -1240,6 +1245,71 @@ impl RoutingStore for RawSqlStore {
         let value = result?;
         if let Err(error) = client.finish().await {
             tracing::warn!(operation = "has_active_run_table_pin", error = %error, "SQL Server session cleanup failed");
+        }
+        Ok(value)
+    }
+
+    async fn renew_lease(&self, request: &LeaseRenewal) -> RoutingResult<RoutingLease> {
+        request.validate()?;
+        let version = request
+            .expected_version
+            .checked_add(1)
+            .ok_or_else(|| RoutingError::new(RoutingErrorKind::CorruptState, "routing lease version exhausted"))?;
+        let now = datetime(request.now_unix_ms)?;
+        let expires = datetime(request.expires_at_unix_ms)?;
+        let mut client = self.connect().await?;
+        let result: RoutingResult<_> = async {
+            client
+                .begin_transaction_with_isolation(IsolationLevel::Serializable)
+                .await
+                .map_err(|cause| database_error("begin routing lease renewal", cause))?;
+            let result = async {
+                let rows = client
+                    .query(
+                        &format!(
+                            "UPDATE arrowcol.routing_table_leases SET \
+                            lease_version=@P5, renewed_at_utc=@P6, expires_at_utc=@P7 \
+                         OUTPUT INSERTED.{columns} \
+                         WHERE implementation_pool=@P1 AND catalog_name=@P2 AND schema_name=@P3 AND table_name=@P4 \
+                           AND lease_version=@P8 AND state='active' \
+                           AND issued_at_utc<=@P6 AND expires_at_utc>@P6 AND expires_at_utc<@P7;",
+                            columns = LEASE_COLUMNS.replace(", ", ", INSERTED.")
+                        ),
+                        &[
+                            &request.key.implementation_pool.to_string(),
+                            &request.key.table.catalog().as_str(),
+                            &request.key.table.schema().as_str(),
+                            &request.key.table.table().as_str(),
+                            &to_i64(version, "lease version")?,
+                            &now,
+                            &expires,
+                            &to_i64(request.expected_version, "expected lease version")?,
+                        ],
+                    )
+                    .await
+                    .map_err(|cause| database_error("renew routing lease", cause))?
+                    .into_first_result()
+                    .await
+                    .map_err(|cause| database_error("read routing lease renewal result", cause))?;
+                let row = rows.into_iter().next().ok_or_else(|| {
+                    RoutingError::new(
+                        RoutingErrorKind::Conflict,
+                        "routing lease changed or cannot be extended before renewal compare-and-set",
+                    )
+                })?;
+                lease_from_row(&row)
+            }
+            .await;
+            finish_transaction(&mut client, result, "renew routing lease").await
+        }
+        .await;
+        let value = result?;
+        if let Err(error) = client.finish().await {
+            tracing::warn!(
+                operation = "renew_lease",
+                error = %error,
+                "SQL Server session cleanup failed after confirmed success; discarding connection"
+            );
         }
         Ok(value)
     }

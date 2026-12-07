@@ -8,9 +8,9 @@ use arrowcol_protocol::{
 use tokio::sync::RwLock;
 
 use crate::{
-    LeaseCas, LeaseClaim, LeaseKey, LeaseState, LeaseSuccession, LeaseTransfer, RoutingError, RoutingErrorKind,
-    RoutingLease, RoutingPolicy, RoutingResult, RoutingStore, RoutingView, RunTablePin, collector_is_eligible,
-    rank_collectors,
+    CollectorState, LeaseCas, LeaseClaim, LeaseKey, LeaseRenewal, LeaseState, LeaseSuccession, LeaseTransfer,
+    RoutingError, RoutingErrorKind, RoutingLease, RoutingPolicy, RoutingResult, RoutingStore, RoutingView, RunTablePin,
+    collector_is_eligible, rank_collectors,
 };
 
 /// Flight SQL control operation declared before the request body.
@@ -64,6 +64,8 @@ pub struct RouteAssignment {
 pub struct RebalanceReport {
     /// Active leases changed to draining.
     pub drains_started: u64,
+    /// Healthy holders' leases extended without changing lineage or epoch.
+    pub renewals_completed: u64,
     /// Fully drained leases transferred with a greater epoch.
     pub transfers_completed: u64,
     /// Crashed holders' leases handed to their same-instance-key restart with
@@ -683,6 +685,32 @@ impl RoutingEngine {
                             }
                             Err(error) => return Err(error),
                         }
+                    } else if lease_is_due_for_renewal(lease, now, self.policy.lease_ttl_ms)
+                        && view.collectors.get(&lease.holder_instance_id).is_some_and(|collector| {
+                            collector.state == CollectorState::Ready && collector.registration.is_live_at(now)
+                        })
+                    {
+                        // A live holder keeps its lineage: letting a healthy lease lapse
+                        // makes the holder's own in-flight commits fail the fence.
+                        match self
+                            .store
+                            .renew_lease(&LeaseRenewal {
+                                key: lease.key.clone(),
+                                expected_version: lease.lease_version,
+                                now_unix_ms: now,
+                                expires_at_unix_ms: add_millis(now, self.policy.lease_ttl_ms)?,
+                            })
+                            .await
+                        {
+                            Ok(updated) => {
+                                self.cache_lease(updated).await?;
+                                report.renewals_completed = report.renewals_completed.saturating_add(1);
+                            }
+                            Err(error) if error.kind() == RoutingErrorKind::Conflict => {
+                                report.conflicts = report.conflicts.saturating_add(1);
+                            }
+                            Err(error) => return Err(error),
+                        }
                     }
                 }
                 LeaseState::Draining => {
@@ -745,6 +773,10 @@ impl RoutingEngine {
         *guard = Some(Arc::clone(&updated));
         Ok(updated)
     }
+}
+
+fn lease_is_due_for_renewal(lease: &RoutingLease, now: UnixMillis, lease_ttl_ms: u64) -> bool {
+    lease.expires_at_unix_ms.get().saturating_sub(now.get()) <= lease_ttl_ms / 2
 }
 
 fn has_other_active_table_lease(
