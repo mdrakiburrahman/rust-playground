@@ -3,13 +3,14 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
-  collectorSnapshot, datasetDdl, dmvCatalog, dmvDefinitions, formatCatalogSource, importCollectorSnapshot,
-  type DmvCatalogSource,
+  collectorDdl, collectorDdlFile, collectorSnapshot, collectorSourceKey, collectorSourceText, datasetDdl, dmvCatalog,
+  dmvDefinitions, formatCatalogSource, importCollectorSnapshot, type DmvCatalogSource,
 } from '../src/nuget-dmv.js';
 
 const fixture = readFileSync('projects/loadtest/schemas/sqlserver.sql', 'utf8');
 const catalogText = readFileSync('tools/libs/arrowcol-sdk-gen/catalog/dmv-catalog.json', 'utf8').replace(/\r\n/g, '\n');
 const source = JSON.parse(catalogText) as DmvCatalogSource;
+const collectorText = readFileSync(collectorDdlFile, 'utf8').replace(/\r\n/g, '\n');
 const commit = '0123456789abcdef0123456789abcdef01234567';
 const snapshot = (datasets: object[]) => `${JSON.stringify({ version: 1, datasets }, null, 2).replace(/\n/g, '\r\n')}\n`;
 const sample = {
@@ -44,11 +45,11 @@ test('reject unexpected fixture shapes rather than inventing a contract', () => 
   assert.throws(() => dmvDefinitions('CREATE TABLE telemetry.sqlserver.sqlserver_example (name STRING NOT NULL) USING DELTA;'), /missing customer_id/);
 });
 
-test('catalog keeps the legacy tables and adds PaaS families and one bounded table per public view', () => {
-  const datasets = dmvCatalog(fixture, source);
+test('catalog keeps the legacy tables and adds PaaS families, one bounded table per public view and DmvCollector', () => {
+  const datasets = dmvCatalog(fixture, source, collectorText);
   const count = (family: string) => datasets.filter(dataset => dataset.family === family).length;
   assert.deepEqual([datasets.length, count('sqlserver_dmv_v2'), count('sqldb_single_database'), count('sqldb_elastic_pool'),
-    count('sqlmi'), count('dmv')], [140, 32, 9, 7, 9, 83]);
+    count('sqlmi'), count('dmv'), count('dmvcollector')], [416, 32, 9, 7, 9, 83, 276]);
   assert.equal(new Set(datasets.map(dataset => dataset.table)).size, datasets.length);
   const legacy = dmvDefinitions(fixture);
   for (const dataset of datasets.filter(dataset => dataset.family === 'sqlserver_dmv_v2')) {
@@ -81,7 +82,8 @@ test('catalog keeps the legacy tables and adds PaaS families and one bounded tab
 test('reject catalog entries that would silently change what is collected', () => {
   const view = { view: 'dm_os_wait_stats', interval: '00:05:00', provenance: ['sql-docs'], targets: ['sqlserver'] };
   const reject = (entry: object, message: RegExp) =>
-    assert.throws(() => dmvCatalog(fixture, { ...source, families: {}, views: [{ ...view, columns: ['wait_type STRING'], ...entry }] }), message);
+    assert.throws(() => dmvCatalog(fixture, { ...source, families: {}, views: [{ ...view, columns: ['wait_type STRING'], ...entry }] },
+      collectorText), message);
   reject({ columns: ['wait_type NVARCHAR'] }, /Unsupported column/);
   reject({ columns: ['wait_type STRING', 'wait_type BIGINT'] }, /Duplicate column/);
   reject({ query: 'SELECT SYSUTCDATETIME() AS sample_time_utc, wait_type FROM sys.dm_os_wait_stats', top: 10 }, /carries its own bounds/);
@@ -114,6 +116,14 @@ test('reject DmvCollector catalogs that would not rebuild byte for byte', () => 
   reject(snapshot([{ ...sample, columns: [{ name: 'wait_type', type: 'NVARCHAR', nullable: true }] }]), /Unsupported column/);
   reject(snapshot([sample, { ...sample, dataset: 'example_copy' }]), /Duplicate DDL table/);
   reject(snapshot([sample]), /full 40-character/, commit.slice(0, 8));
+});
+
+test('the checked-in DmvCollector copy rebuilds the pinned DsMainDev catalog byte for byte', () => {
+  const collector = source.dmvcollector!;
+  assert.equal(createHash('sha256').update(collectorSnapshot(collector, collectorText)).digest('hex'), collector.sha256);
+  assert.equal(source.sources[collectorSourceKey], collectorSourceText(collector));
+  const datasets = dmvCatalog(fixture, source, collectorText).filter(dataset => dataset.family === 'dmvcollector');
+  assert.equal(collectorDdl(collector, datasets), collectorText);
 });
 
 test('format the catalog source exactly as it is checked in', () => {
