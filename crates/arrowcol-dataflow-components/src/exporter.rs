@@ -1975,8 +1975,8 @@ mod tests {
         PositiveMeasurement, PressureGauge, SchemaName, TableIdentity, TableName, UnixMillis,
     };
     use arrowcol_routing::{
-        CollectorRegistration, LeaseClaim, LeaseKey, MemoryRoutingStore, RichPressureSnapshot, RoutingStore,
-        SubsystemState,
+        CollectorRegistration, LeaseClaim, LeaseKey, LeaseRenewal, MemoryRoutingStore, RichPressureSnapshot,
+        RoutingStore, SubsystemState,
     };
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
@@ -2094,6 +2094,14 @@ mod tests {
     }
 
     async fn lease(store: &Arc<MemoryRoutingStore>, holder: CollectorInstanceId) -> arrowcol_routing::RoutingLease {
+        lease_for(store, holder, 60_000).await
+    }
+
+    async fn lease_for(
+        store: &Arc<MemoryRoutingStore>,
+        holder: CollectorInstanceId,
+        ttl_ms: u64,
+    ) -> arrowcol_routing::RoutingLease {
         let observed = now();
         store
             .register_collector(&CollectorRegistration {
@@ -2148,7 +2156,7 @@ mod tests {
                 key: LeaseKey::new(ImplementationPool::Dataflow, table()),
                 candidate_instance_id: holder,
                 now_unix_ms: observed,
-                expires_at_unix_ms: UnixMillis::new(observed.get() + 60_000).expect("expiry"),
+                expires_at_unix_ms: UnixMillis::new(observed.get() + ttl_ms).expect("expiry"),
                 minimum_snapshot_at_unix_ms: observed,
                 distinct_table_owners: false,
             })
@@ -3593,6 +3601,116 @@ mod tests {
             let snapshot = metrics.publication_backlog_snapshot();
             assert!(snapshot.available, "{:?}", snapshot.unknown_reason);
             assert_eq!((snapshot.publications, snapshot.rows), (Some(0), Some(0)));
+        }
+    }
+
+    /// Scenario: A publication is admitted under a short table lease and its Delta commit is still waiting when the
+    /// lease's original expiry passes, once without and once with in-place renewals by the router.
+    /// Guarantees: Without renewal the commit boundary refuses it with a known-uncommitted retryable outcome. With
+    /// renewal the lease keeps its lineage, the unchanged binding logic still treats the original envelope as current,
+    /// and both the earlier and a later publication carrying the original lease commit past the original expiry
+    /// without rebinding, deferral or a failure.
+    #[tokio::test]
+    async fn publications_admitted_before_lease_renewal_commit_past_the_original_expiry() {
+        for renewed in [false, true] {
+            let directory = tempfile::tempdir().expect("directory");
+            let store = Arc::new(MemoryRoutingStore::default());
+            let holder = CollectorInstanceId::new();
+            let lease = lease_for(&store, holder, 1_500).await;
+            let metrics = durable_metrics(holder, Some("test"));
+            let exporter = GenericDeltaExporter::with_batching(
+                directory.path().to_path_buf(),
+                Arc::clone(&store) as Arc<dyn RoutingStore>,
+                arrow_deltalake::commit::CommitOptions::default(),
+                FileBatchConfig {
+                    max_age: std::time::Duration::from_secs(60),
+                    ..Default::default()
+                },
+                Arc::clone(&metrics),
+            )
+            .expect("exporter");
+            let envelope = envelope_for(&lease);
+            let first = exporter.stage(envelope_pdata(envelope.clone())).await.expect("stage");
+
+            let mut current = lease.clone();
+            if renewed {
+                for _ in 0..2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    let observed = now();
+                    let previous = current;
+                    current = store
+                        .renew_lease(&LeaseRenewal {
+                            key: LeaseKey::new(ImplementationPool::Dataflow, table()),
+                            expected_version: previous.lease_version,
+                            now_unix_ms: observed,
+                            expires_at_unix_ms: UnixMillis::new(observed.get() + 1_500).expect("expiry"),
+                        })
+                        .await
+                        .expect("renewal");
+                    assert_eq!(
+                        (current.lease_id, current.fencing_epoch, current.holder_instance_id),
+                        (lease.lease_id, lease.fencing_epoch, lease.holder_instance_id)
+                    );
+                    assert!(current.expires_at_unix_ms > previous.expires_at_unix_ms);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(1_700)).await;
+            }
+            assert!(now() > lease.expires_at_unix_ms, "the original expiry has passed");
+
+            if renewed {
+                assert_eq!(
+                    crate::routing::lease_binding(
+                        &envelope,
+                        Some(&current),
+                        ExportingProcess {
+                            instance_id: holder,
+                            instance_key: Some("test"),
+                        },
+                        now(),
+                    ),
+                    LeaseBinding::Current
+                );
+                let second = exporter
+                    .stage(envelope_pdata(envelope_for(&lease)))
+                    .await
+                    .expect("late stage");
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    let _ = exporter.backend.flush_pending().await;
+                    first.wait().await.expect("publication admitted before renewal");
+                    second
+                        .wait()
+                        .await
+                        .expect("publication admitted after the original expiry");
+                })
+                .await
+                .expect("bounded publications");
+                assert!(delta_version_exists(directory.path(), 1));
+                let prometheus = metrics.prometheus();
+                for line in [
+                    "arrowcol_delta_failures_total 0\n",
+                    "arrowcol_dataflow_rebound_batches_total 0\n",
+                    "arrowcol_dataflow_replay_deferred_total 0\n",
+                ] {
+                    assert!(prometheus.contains(line), "{line}");
+                }
+            } else {
+                let error = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    let _ = exporter.backend.flush_pending().await;
+                    first.wait().await
+                })
+                .await
+                .expect("bounded publication")
+                .expect_err("expired lease");
+                assert!(!error.permanent());
+                assert!(error.to_string().contains("routing lease"), "{error}");
+                assert!(!delta_version_exists(directory.path(), 1));
+                assert!(metrics.prometheus().contains("arrowcol_delta_failures_total 1\n"));
+                let snapshot = metrics.publication_backlog_snapshot();
+                assert!(snapshot.available, "{:?}", snapshot.unknown_reason);
+                assert_eq!((snapshot.publications, snapshot.rows), (Some(0), Some(0)));
+            }
         }
     }
 
