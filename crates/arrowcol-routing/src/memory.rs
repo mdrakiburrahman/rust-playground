@@ -7,9 +7,9 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use crate::{
-    CollectorRecord, CollectorRegistration, CollectorState, LeaseCas, LeaseClaim, LeaseState, LeaseSuccession,
-    LeaseTransfer, RichPressureSnapshot, RoutingError, RoutingErrorKind, RoutingLease, RoutingResult, RoutingStore,
-    RoutingView, RunTablePin,
+    CollectorRecord, CollectorRegistration, CollectorState, LeaseCas, LeaseClaim, LeaseRenewal, LeaseState,
+    LeaseSuccession, LeaseTransfer, RichPressureSnapshot, RoutingError, RoutingErrorKind, RoutingLease, RoutingResult,
+    RoutingStore, RoutingView, RunTablePin,
 };
 
 #[derive(Default)]
@@ -30,6 +30,8 @@ pub struct MemoryOperationCounts {
     pub claim_lease: u64,
     /// Initial run-table owner binding attempts.
     pub bind_initial_run_table_pin: u64,
+    /// Renewal compare-and-set operations.
+    pub renew: u64,
     /// Drain compare-and-set operations.
     pub begin_drain: u64,
     /// Transfer compare-and-set operations.
@@ -46,6 +48,7 @@ pub struct MemoryRoutingStore {
     load_view: Arc<AtomicU64>,
     claim_lease: Arc<AtomicU64>,
     bind_initial_run_table_pin: Arc<AtomicU64>,
+    renew: Arc<AtomicU64>,
     begin_drain: Arc<AtomicU64>,
     transfer: Arc<AtomicU64>,
     succession: Arc<AtomicU64>,
@@ -59,6 +62,7 @@ impl Default for MemoryRoutingStore {
             load_view: Arc::new(AtomicU64::new(0)),
             claim_lease: Arc::new(AtomicU64::new(0)),
             bind_initial_run_table_pin: Arc::new(AtomicU64::new(0)),
+            renew: Arc::new(AtomicU64::new(0)),
             begin_drain: Arc::new(AtomicU64::new(0)),
             transfer: Arc::new(AtomicU64::new(0)),
             succession: Arc::new(AtomicU64::new(0)),
@@ -81,6 +85,7 @@ impl MemoryRoutingStore {
             load_view: self.load_view.load(Ordering::Relaxed),
             claim_lease: self.claim_lease.load(Ordering::Relaxed),
             bind_initial_run_table_pin: self.bind_initial_run_table_pin.load(Ordering::Relaxed),
+            renew: self.renew.load(Ordering::Relaxed),
             begin_drain: self.begin_drain.load(Ordering::Relaxed),
             transfer: self.transfer.load(Ordering::Relaxed),
             succession: self.succession.load(Ordering::Relaxed),
@@ -461,6 +466,35 @@ impl RoutingStore for MemoryRoutingStore {
         self.ensure_available()?;
         let state = self.state.lock().await;
         Ok(has_active_run_pin(&state, key, now))
+    }
+
+    async fn renew_lease(&self, request: &LeaseRenewal) -> RoutingResult<RoutingLease> {
+        self.renew.fetch_add(1, Ordering::Relaxed);
+        self.ensure_available()?;
+        request.validate()?;
+        let mut state = self.state.lock().await;
+        let existing = state
+            .leases
+            .get_mut(&request.key)
+            .ok_or_else(|| RoutingError::new(RoutingErrorKind::Conflict, "routing lease was not found"))?;
+        if existing.lease_version != request.expected_version
+            || existing.state != LeaseState::Active
+            || !existing.is_valid_at(request.now_unix_ms)
+            || request.expires_at_unix_ms <= existing.expires_at_unix_ms
+        {
+            return Err(RoutingError::new(
+                RoutingErrorKind::Conflict,
+                "routing lease changed or cannot be extended before renewal compare-and-set",
+            ));
+        }
+        existing.lease_version = existing
+            .lease_version
+            .checked_add(1)
+            .ok_or_else(|| RoutingError::new(RoutingErrorKind::CorruptState, "routing lease version is exhausted"))?;
+        existing.renewed_at_unix_ms = request.now_unix_ms;
+        existing.expires_at_unix_ms = request.expires_at_unix_ms;
+        existing.validate()?;
+        Ok(existing.clone())
     }
 
     async fn begin_lease_drain(&self, request: &LeaseCas) -> RoutingResult<RoutingLease> {
