@@ -60,10 +60,10 @@ export async function buildClient(generated: string, version: 1 | 2, signal: Abo
       '[package]', `name = "schema-evolution-client-v${version}"`, 'version = "0.1.0"', 'edition = "2024"',
       '[workspace]', '[features]', 'v2 = []', `[dependencies.sdk]`, `package = ${JSON.stringify(name)}`,
       `path = ${JSON.stringify(path.join(directory, 'rust'))}`, '[dependencies]',
-      'arrow-array = "=58.4.0"', 'arrow-schema = "=58.4.0"',
-      'arrow-flight = { version = "=58.4.0", default-features = false }', 'futures = "=0.3.34"',
+      'arrow-array = "=59.3.2"', 'arrow-schema = "=59.3.2"',
+      'arrow-flight = { version = "=59.3.2", default-features = false }', 'futures = "=0.3.34"',
       'serde_json = "=1.0.154"', 'tonic = { version = "=0.14.6", features = ["transport"] }',
-      'tokio = { version = "=1.53.2", features = ["macros", "rt-multi-thread"] }', '',
+      'tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }', '',
     ].join('\n');
     fs.writeFileSync(path.join(client, 'Cargo.toml'), manifest);
     const manifestArg = ['--manifest-path', path.join(client, 'Cargo.toml')];
@@ -88,8 +88,8 @@ export async function buildCatalogProof(signal: AbortSignal): Promise<string> {
     '[[bin]]', 'name = "schema-evolution-inspect-parquet"', 'path = "src/inspect-parquet.rs"',
     '[workspace]', '[dependencies.arrowcol-catalog-client]',
     `path = ${JSON.stringify(path.join(WORKSPACE, 'crates/arrowcol-catalog-client'))}`, '[dependencies]',
-    'serde_json = "=1.0.154"', 'tokio = { version = "=1.53.2", features = ["macros", "rt-multi-thread"] }', '',
-    'arrow-array = "=58.4.0"', 'parquet = { version = "=58.4.0", default-features = false, features = ["arrow", "snap", "zstd"] }', '',
+    'serde_json = "=1.0.154"', 'tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }', '',
+    'arrow-array = "=59.3.2"', 'parquet = { version = "=59.3.2", default-features = false, features = ["arrow", "snap", "zstd"] }', '',
     '[dev-dependencies]', 'tempfile = "=3.27.0"', '',
   ].join('\n'));
   const manifestArg = ['--manifest-path', path.join(client, 'Cargo.toml')];

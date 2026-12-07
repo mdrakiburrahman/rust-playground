@@ -32,7 +32,6 @@ use otel_arrow_dfe_engine::node::NodeId;
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
 use otel_arrow_dfe_otap::OTAP_EXPORTER_FACTORIES;
 use otel_arrow_dfe_otap::pdata::OtapPdata;
-use otel_arrow_dfe_pdata::PayloadData;
 use prost::Message as _;
 use serde::Deserialize;
 use tonic::metadata::MetadataValue;
@@ -250,7 +249,7 @@ impl ArrowFlightExporter {
         pdata: &OtapPdata,
     ) -> Result<(), ForwardFailure> {
         let (_, payload) = pdata.clone().into_parts();
-        let PayloadData::PdataArrowRecords(records) = payload.into_data() else {
+        let Ok(records) = payload.into_pdata_arrow() else {
             return Err(ExportFailure::Permanent("arrow_flight exporter requires Arrowcol pdata".to_owned()).into());
         };
         for decoded in decode_record_set(*records).map_err(ExportFailure::Envelope)? {
@@ -527,7 +526,7 @@ mod tests {
         SCHEMA_METADATA_KEY, TABLE_METADATA_KEY,
     };
     use arrowcol_routing::{LeaseKey, MemoryRoutingStore, RoutingStore};
-    use otel_arrow_dfe_pdata::OtapPayload;
+    use otel_arrow_dfe_pdata_codec::OtapPayload;
     use tokio_stream::wrappers::TcpListenerStream;
     use tonic::service::InterceptorLayer;
     use tonic::transport::{Identity, ServerTlsConfig};

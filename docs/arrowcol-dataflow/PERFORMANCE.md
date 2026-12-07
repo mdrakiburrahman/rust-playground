@@ -51,11 +51,11 @@ Sorting metadata must match a verified physical sort; it cannot assert ordering
 for an unsorted file. Explicit `sorting_columns: []` clears inherited metadata.
 Row-group byte and page limits are estimates, not process-memory ceilings.
 Disabling offset indexes requires `statistics: "none"` or `"chunk"` on every
-physical column; page statistics force offset indexes in Parquet 58.4, so
+physical column; page statistics force offset indexes in Parquet 59.3, so
 conflicting requests fail instead of silently ignoring the setting.
 `max_row_group_rows`, `max_row_group_bytes`, `column_index_truncate_length`
 and `statistics_truncate_length` accept a positive integer or the string
-`"unlimited"` (upstream `None`); omitting a field keeps the Parquet 58.4
+`"unlimited"` (upstream `None`); omitting a field keeps the Parquet 59.3
 default, and explicit `null` is rejected. Under an applied layout, an unlimited
 `max_row_group_rows` overrides the layout's cap and reads back as
 `row_group_rows: null`. `bloom_filter_position` is `after_row_group` (default) or `end`.

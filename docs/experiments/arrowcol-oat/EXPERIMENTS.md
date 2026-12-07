@@ -19,14 +19,7 @@ The `scale_out_single_table` profile reports ranked commit-window throughput onl
 
 ## Collector shutdown drain
 
-For a workload that continues publishing after SIGTERM, set
-`tunables.collector.shutdown_drain_timeout_seconds` (for example `240`) and
-`collector_stop_grace_seconds` to at least twice that value plus 60 (for
-example `540`). Both local Compose and AKS use the same guard: the DFE drains
-producer pipelines before system observability, and the outer stop grace
-also reserves time for terminal routing writes. Omitted drain budgets stay at
-60 seconds. Compare the effective engine setting and the actual drain outcome
-in the cell evidence; configuring a larger budget is not proof of a clean drain.
+For a workload that continues publishing after SIGTERM, set `tunables.collector.shutdown_drain_timeout_seconds` (for example `240`) and `collector_stop_grace_seconds` to at least twice that value plus 60 (for example `540`). Both local Compose and AKS use the same guard: the collector's [dfe-host](../../../crates/dfe-host/README.md) drains producer pipelines before system observability, and the outer stop grace also reserves time for terminal routing writes. Omitted drain budgets stay at 60 seconds. Compare the effective engine setting and the actual drain outcome in the cell evidence; configuring a larger budget is not proof of a clean drain.
 
 ## Local launcher deadline and recovery
 

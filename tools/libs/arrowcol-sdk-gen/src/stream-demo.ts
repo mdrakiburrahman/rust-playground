@@ -88,9 +88,9 @@ path = ${JSON.stringify(join(sample, 'rust/inspect.rs'))}
 [dependencies]
 models = { package = ${JSON.stringify(model('rust').name)}, path = ${JSON.stringify(join(sdk, 'models/rust'))} }
 arrowcol-sdk-runtime = { path = ${JSON.stringify(join(sdk, 'runtime/arrowcol-sdk-runtime'))} }
-tokio = { version = "=1.53.2", features = ["macros", "rt-multi-thread", "signal"] }
-arrow-array = "=58.4.0"
-parquet = { version = "=58.4.0", features = ["arrow"] }
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "signal"] }
+arrow-array = "=59.3.2"
+parquet = { version = "=59.3.2", features = ["arrow"] }
 serde_json = "=1.0.154"
 `);
     writeFileSync(csProject, `<Project Sdk="Microsoft.NET.Sdk">

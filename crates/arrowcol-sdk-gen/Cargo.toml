@@ -10,9 +10,9 @@ description = "Deterministic Rust and TypeScript SDK generation for Arrowcol cat
 readme = "README.md"
 
 [dependencies]
-arrow-flight = { version = "58.4", default-features = false, features = ["flight-sql"] }
-arrow-ipc = { version = "58.4", default-features = false }
-arrow-schema = { version = "58.4", default-features = false }
+arrow-flight = { version = "59.3", default-features = false, features = ["flight-sql"] }
+arrow-ipc = { version = "59.3", default-features = false }
+arrow-schema = { version = "59.3", default-features = false }
 arrowcol-catalog = { path = "../arrowcol-catalog" }
 arrowcol-catalog-client = { path = "../arrowcol-catalog-client" }
 arrowcol-protocol = { path = "../arrowcol-protocol" }

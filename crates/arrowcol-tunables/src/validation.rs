@@ -1830,6 +1830,10 @@ fn validate_wal(wal: Option<&WalTunables>) -> Result<()> {
     if wal.initial_retry_interval_ms.unwrap_or(250) > wal.max_retry_interval_ms.unwrap_or(2_000) {
         bail!("wal.initial_retry_interval_ms must not exceed max_retry_interval_ms");
     }
+    // The collector's durable buffer requires polling faster than its default 5 s ownership heartbeat.
+    if wal.poll_interval_ms.is_some_and(|value| value >= 5_000) {
+        bail!("wal.poll_interval_ms must be shorter than the collector's 5000 ms ownership heartbeat");
+    }
     if wal
         .retry_multiplier
         .is_some_and(|value| !value.is_finite() || !(1.0..=10.0).contains(&value))
@@ -4597,6 +4601,14 @@ mod tests {
             ..Default::default()
         };
         assert!(error_text(invalid.validate()).contains("initial_retry_interval_ms"));
+        let invalid = Tunables {
+            wal: Some(WalTunables {
+                poll_interval_ms: Some(5_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(error_text(invalid.validate()).contains("poll_interval_ms"));
         let invalid = Tunables {
             transport: Some(TransportTunables {
                 stream_window_bytes: Some(16_777_217),

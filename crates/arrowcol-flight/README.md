@@ -1,6 +1,6 @@
 # arrowcol-flight
 
-Reusable Arrow Flight 58.3-compatible ingress runtime shared by the direct and
+Reusable Arrow Flight 59.3-compatible ingress runtime shared by the direct and
 OTAP dataflow collectors. The crate owns transport concerns and deliberately
 does not own a listener, receipt store, direct buffer, Delta publisher, or DFE
 pipeline.

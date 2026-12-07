@@ -214,7 +214,7 @@ edition = "2024"
 [dependencies]
 models = { package = "GENERATED_MODELS_PACKAGE", path = "../sdk/models/rust" }
 arrowcol-sdk-runtime = { path = "../sdk/runtime/arrowcol-sdk-runtime" }
-tokio = { version = "=1.53.2", features = ["macros", "rt-multi-thread", "signal"] }
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "signal"] }
 ```
 
 In `app/src/main.rs`, import the ordinary prost event and the reusable SDK.

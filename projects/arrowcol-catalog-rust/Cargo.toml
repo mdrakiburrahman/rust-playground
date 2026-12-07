@@ -10,9 +10,9 @@ description = "Standalone Rust Spark SQL schema catalog and resumable CES servic
 
 [dependencies]
 anyhow.workspace = true
-arrow-array = { version = "58.3", default-features = false }
-arrow-flight = { version = "58.3", default-features = false, features = ["flight-sql"] }
-arrow-schema = { version = "58.3", default-features = false }
+arrow-array = { version = "59.3", default-features = false }
+arrow-flight = { version = "59.3", default-features = false, features = ["flight-sql"] }
+arrow-schema = { version = "59.3", default-features = false }
 arrow-deltalake = { path = "../../crates/arrow-deltalake" }
 arrowcol-buffer = { path = "../../crates/arrowcol-buffer" }
 opentelemetry.workspace = true

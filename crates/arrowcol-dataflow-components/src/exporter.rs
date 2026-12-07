@@ -22,7 +22,6 @@ use otel_arrow_dfe_engine::terminal_state::TerminalState;
 use otel_arrow_dfe_engine::{ConsumerEffectHandlerExtension, ExporterFactory};
 use otel_arrow_dfe_otap::OTAP_EXPORTER_FACTORIES;
 use otel_arrow_dfe_otap::pdata::OtapPdata;
-use otel_arrow_dfe_pdata::PayloadData;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
@@ -176,9 +175,9 @@ impl GenericDeltaExporter {
         let (context, payload) = pdata.into_parts();
         let compact_feedback = self.backend.batching.max_pending_commit_bytes != 0 && !context.may_return_payload();
         drop(context);
-        let records = match payload.into_data() {
-            PayloadData::PdataArrowRecords(records) => *records,
-            PayloadData::OtlpBytes(_) | PayloadData::OtapArrowRecords(_) => {
+        let records = match payload.into_pdata_arrow() {
+            Ok(records) => *records,
+            Err(_) => {
                 return Err(ExportFailure::Permanent(
                     "generic Delta exporter accepts only Arrowcol pluggable Arrow pdata".to_owned(),
                 ));
@@ -1840,7 +1839,7 @@ fn record_publication_outcome(
     published: bool,
 ) -> Result<(), String> {
     let (_, payload) = pdata.clone().into_parts();
-    let PayloadData::PdataArrowRecords(records) = payload.into_data() else {
+    let Ok(records) = payload.into_pdata_arrow() else {
         return Err("publication outcome is not Arrowcol pdata".to_owned());
     };
     let batches = decode_record_set(*records).map_err(|error| error.to_string())?;
@@ -2067,7 +2066,7 @@ mod tests {
 
     fn envelope_pdata(envelope: ArrowcolBatchEnvelope) -> OtapPdata {
         let records = encode_record_batch(envelope, fixture_batch()).expect("records");
-        OtapPdata::new_todo_context(otel_arrow_dfe_pdata::OtapPayload::from_pdata_arrow(records))
+        OtapPdata::new_todo_context(otel_arrow_dfe_pdata_codec::OtapPayload::from_pdata_arrow(records))
     }
 
     fn partitioned_envelope_pdata(envelope: ArrowcolBatchEnvelope, regions: &[String]) -> OtapPdata {
@@ -2085,7 +2084,7 @@ mod tests {
         )
         .expect("partitioned batch");
         let records = encode_record_batch(envelope, batch).expect("records");
-        OtapPdata::new_todo_context(otel_arrow_dfe_pdata::OtapPayload::from_pdata_arrow(records))
+        OtapPdata::new_todo_context(otel_arrow_dfe_pdata_codec::OtapPayload::from_pdata_arrow(records))
     }
 
     fn add_file_count(root: &std::path::Path) -> usize {
@@ -2176,7 +2175,7 @@ mod tests {
                 let column = Arc::downgrade(batch.column(0));
                 let records = encode_record_batch(envelope_for(&lease), batch).expect("records");
                 let mut feedback =
-                    OtapPdata::new_todo_context(otel_arrow_dfe_pdata::OtapPayload::from_pdata_arrow(records));
+                    OtapPdata::new_todo_context(otel_arrow_dfe_pdata_codec::OtapPayload::from_pdata_arrow(records));
                 if return_data {
                     feedback = feedback.test_subscribe_to(
                         otel_arrow_dfe_engine::Interests::ACKS | otel_arrow_dfe_engine::Interests::RETURN_DATA,
@@ -2422,7 +2421,7 @@ mod tests {
             let records = encode_record_batch(envelope, batch).expect("records");
             exporter
                 .stage(OtapPdata::new_todo_context(
-                    otel_arrow_dfe_pdata::OtapPayload::from_pdata_arrow(records),
+                    otel_arrow_dfe_pdata_codec::OtapPayload::from_pdata_arrow(records),
                 ))
                 .await
                 .expect("second")
@@ -2748,7 +2747,7 @@ mod tests {
             .run_test(move |mut context| async move {
                 let recovered = next_durable_batch(&mut context).await;
                 let (_, payload) = recovered.into_parts();
-                let PayloadData::PdataArrowRecords(records) = payload.into_data() else {
+                let Ok(records) = payload.into_pdata_arrow() else {
                     panic!("recovered publication lost its Arrow representation");
                 };
                 let decoded = decode_record_set(*records).expect("recovered envelope");
@@ -3218,7 +3217,7 @@ mod tests {
         drop(files);
         drop(partial);
         let records = encode_record_batch(envelope, batch).expect("records");
-        let pdata = OtapPdata::new_todo_context(otel_arrow_dfe_pdata::OtapPayload::from_pdata_arrow(records));
+        let pdata = OtapPdata::new_todo_context(otel_arrow_dfe_pdata_codec::OtapPayload::from_pdata_arrow(records));
         exporter.export(pdata.clone()).await.expect("partition publication");
         exporter.export(pdata).await.expect("replay");
         let mut rows = 0;
@@ -4777,7 +4776,7 @@ mod tests {
         .expect("live pdata");
         exporter
             .export(OtapPdata::new_todo_context(
-                otel_arrow_dfe_pdata::OtapPayload::from_pdata_arrow(records),
+                otel_arrow_dfe_pdata_codec::OtapPayload::from_pdata_arrow(records),
             ))
             .await
             .expect("live Delta export");

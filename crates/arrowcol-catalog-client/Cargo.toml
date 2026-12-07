@@ -14,7 +14,7 @@ base64 = "0.22"
 hmac = "0.12"
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
-arrow-flight = { version = "58.3", default-features = false, features = ["flight-sql"] }
+arrow-flight = { version = "59.3", default-features = false, features = ["flight-sql"] }
 arrowcol-catalog = { path = "../arrowcol-catalog" }
 arrowcol-protocol = { path = "../arrowcol-protocol" }
 async-trait = "0.1"

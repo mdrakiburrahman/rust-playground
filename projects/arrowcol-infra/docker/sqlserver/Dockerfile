@@ -25,8 +25,7 @@ COPY --chmod=0444 verification/verify.sql /opt/arrowcol/verification/verify.sql
 # Newer BuildKit versions also apply COPY's read-only mode to destination directories.
 RUN setcap -r /opt/mssql/bin/sqlservr \
     && chown -R mssql:mssql /opt/arrowcol \
-    && chmod 0555 /opt/arrowcol /opt/arrowcol/sql \
-        /opt/arrowcol/migrations /opt/arrowcol/verification
+    && chmod -R a=rX /opt/arrowcol
 
 ENTRYPOINT ["/usr/local/bin/sqlserver-secret-entrypoint"]
 CMD ["/opt/mssql/bin/sqlservr"]
