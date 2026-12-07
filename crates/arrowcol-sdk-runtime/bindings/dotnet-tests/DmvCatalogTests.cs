@@ -67,6 +67,22 @@ public sealed class DmvCatalogTests
     }
 
     [Fact]
+    public void PackagedDmvCollectorTablesAreSchemaOnlyAndKeepTheirNames()
+    {
+        var collector = TestCatalog.Packaged.Datasets.Where(dataset => dataset.Family == "dmvcollector").ToList();
+
+        Assert.Equal(276, collector.Count);
+        Assert.All(collector, dataset =>
+        {
+            Assert.False(dataset.Collectable);
+            Assert.StartsWith("tsf.events.", dataset.Table, StringComparison.Ordinal);
+            Assert.DoesNotContain(dataset.Columns, column => column.Name == DmvCatalog.CustomerId);
+        });
+        Assert.Contains(collector, dataset => dataset.Interval == TimeSpan.FromDays(1));
+        Assert.Contains(collector, dataset => dataset.Table != $"tsf.events.{dataset.Dataset}");
+    }
+
+    [Fact]
     public void SchemaOnlyDatasetsLoadWithoutCustomerId()
     {
         var temp = Directory.CreateTempSubdirectory("arrowcol-dmv-");

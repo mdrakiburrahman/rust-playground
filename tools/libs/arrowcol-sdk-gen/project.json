@@ -32,6 +32,15 @@
         "forwardAllArgs": false
       }
     },
+    "dmvcollector-sync": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "options": {
+        "command": "npx --no-install tsx tools/libs/arrowcol-sdk-gen/src/dmvcollector-sync.ts",
+        "cwd": "{workspaceRoot}",
+        "forwardAllArgs": true
+      }
+    },
     "clean": {
       "executor": "nx:run-commands",
       "cache": false,

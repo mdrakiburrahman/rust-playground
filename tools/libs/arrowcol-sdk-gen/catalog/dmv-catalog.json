@@ -2,7 +2,8 @@
   "version": 1,
   "sources": {
     "sql-server-2025": "sys.all_columns of Microsoft SQL Server 2025 (RTM-CU11) 17.0.5065.9, image mcr.microsoft.com/mssql/server@sha256:05644dad1266ca3d445d1e8f6d2ebb9a6a03df9a39376e0f7b48917356dca9d9",
-    "sql-docs": "https://github.com/MicrosoftDocs/sql-docs/tree/ec5c1800da9b33e6198052f756a7666e4813c245/docs/relational-databases/system-dynamic-management-objects/"
+    "sql-docs": "https://github.com/MicrosoftDocs/sql-docs/tree/ec5c1800da9b33e6198052f756a7666e4813c245/docs/relational-databases/system-dynamic-management-objects/",
+    "dsmaindev": "DsMainDev Sql/xdb/Tools/DmvArrowContracts/arrowcol-dmv-catalog.json at 96f3883f8e213f56616c7f50ee26529bc48e3412, sha256 6ac078db03607383568bb899e1661997d0f38c7efa21601d0e5a52856fa34c2d"
   },
   "identity": ["source_server_name STRING", "source_database_name STRING", "source_resource_id STRING", "source_tenant_id STRING"],
   "families": {
@@ -617,5 +618,1945 @@
       "targets": ["sqldb_single_database", "sqlserver"],
       "columns": ["total_count BIGINT", "read_only_count BIGINT", "total_aborts BIGINT", "system_aborts BIGINT", "validation_failures BIGINT", "dependencies_taken BIGINT", "dependencies_failed BIGINT", "savepoint_create BIGINT", "savepoint_rollbacks BIGINT", "savepoint_refreshes BIGINT", "log_bytes_written BIGINT", "phantom_scans_started BIGINT", "phantom_scans_retries BIGINT", "phantom_rows_touched BIGINT", "phantom_rows_expiring BIGINT", "phantom_rows_expired BIGINT", "phantom_rows_expired_removed BIGINT", "scans_started BIGINT", "scans_retried BIGINT", "rows_returned BIGINT", "rows_touched BIGINT", "rows_expiring BIGINT", "rows_expired BIGINT", "rows_expired_removed BIGINT", "row_insert_attempts BIGINT", "row_update_attempts BIGINT", "row_delete_attempts BIGINT", "write_conflicts BIGINT", "unique_constraint_violations BIGINT", "drop_table_memory_attempts BIGINT", "drop_table_memory_failures BIGINT"]
     }
-  ]
+  ],
+  "dmvcollector": {
+    "repository": "DsMainDev",
+    "path": "Sql/xdb/Tools/DmvArrowContracts/arrowcol-dmv-catalog.json",
+    "commit": "96f3883f8e213f56616c7f50ee26529bc48e3412",
+    "sha256": "6ac078db03607383568bb899e1661997d0f38c7efa21601d0e5a52856fa34c2d",
+    "datasets": [
+      {
+        "dataset": "locmonanalyticsdbsnapshotrhc",
+        "table": "tsf.events.locmonanalyticsdbsnapshotrhc",
+        "interval": "00:15:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysdercv",
+        "table": "tsf.events.md_021ff7c87e8a1856e303ce425abd4ddc212ad98c973f5f60b0ee074c31cfa319_4e42046ab7dd1bd8",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysmultiobjrefs",
+        "table": "tsf.events.md_0cdabaa96e594be37c587628c08bf8fc55823328c2eb7317d8f35f6210333c8e_1465df43dd31ecf9",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysiscols",
+        "table": "tsf.events.md_11040981a38dc7590ff376772201178d1a23512b976b9a80f6af9cc1debba746_86a9ec514f3d9384",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysdbreg",
+        "table": "tsf.events.md_13b980dffea96c31f8735bdd5608247e50c1587ea745660c0f47a2c30375a402_6c8bdcfeb0b29ef5",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysowners",
+        "table": "tsf.events.md_20256d00b323371a74aae1a5b311144fd178fba095a84e5e3480f1d201f31c1c",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "syscolpars",
+        "table": "tsf.events.md_273809b6280d8ddcdda4c4322326ce0fef197c66cd9df2ce1fc746d23a0e9b6f_75ec72df05be2113",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "syspru",
+        "table": "tsf.events.md_30127be7800bbcfae10c0e964518bba88ae3491db8620c9d6329719da5b1cd1a",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysexttables",
+        "table": "tsf.events.md_39dbd64e7b4390b8bac454aa7fe198512cdb24f498ec96b76377d4ffe7b0c6cd_13a08bdf6211e40e",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "syscsdictionaries",
+        "table": "tsf.events.md_3d62ceccfa07fb0b558076eb98e3a8a1e53325e8a96ec2a0df77cfc71913bded",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysprivs",
+        "table": "tsf.events.md_482a7c78567805a50f74d7909620cf9e37b553f666b259f6b7afd1d58798b38f_c23576aa5d2cb272",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysdbfiles",
+        "table": "tsf.events.md_493527e9ad777d601411a794605b683f96bb71458fc35a31a9b9121254a15702",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysmultiobjvalues",
+        "table": "tsf.events.md_4977dfa51cde16a665f73c286593de8a117c433bdf6fec26b17e57bf77fdff00_c57b0ff2af36cd86",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysxlgns",
+        "table": "tsf.events.md_4a6979e996082214d9b291007ab1f5f41d76448600b4846394f5b2008ca88187",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysguidrefs",
+        "table": "tsf.events.md_4d8cb1c2cd45f2797c0578efedfc2bb67ce42703bed622549522f2645cf00afd_dc260402a764a880",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysnsobjs",
+        "table": "tsf.events.md_54d73a582bab1738cbb98b6791c657ca60340eb6c3542620992ee1c24a517ca6_ea8571551a80e4f3",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysxmitqueue",
+        "table": "tsf.events.md_571e7836005fa350e452c9a4688c1417733d64c94cedeadbca22784005349fd7_6812d38fbd6c7932",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "syssoftobjrefs",
+        "table": "tsf.events.md_57a0d8d446986aaf996c3350882d406534894f4208efd696c5ec4b54ea4e2478_c74c52316283c6dd",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysidxstats",
+        "table": "tsf.events.md_58c7e43b35b76d190f929cbe9f5903bceb7b56e210484acced55b47a802f5937_e7823d30fcaf4436",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysprufiles",
+        "table": "tsf.events.md_66227504ffbd79fce9a48ca3c9659d80b3dfa5a7705eec12dce3c2e45dd86c05_7d37a9d096a4d061",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysdbfrag",
+        "table": "tsf.events.md_68a85f2c0f52b8dab2fd01d36c7aca82b6f231e40ab1ab693be1a660f1bf9bba",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "syslnklgns",
+        "table": "tsf.events.md_6d4172b10d531544a6ff761f55104d37c11380a1913eb0aac78541913fadc87d",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysaudacts",
+        "table": "tsf.events.md_6dfda86805752f225b0cdd4a25ab0636dea38b71d9e27cba940708790b2e8fcd_b202c06b10c730fc",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysftinds",
+        "table": "tsf.events.md_72f69081fa8aea61d8aaf54fc3349eb0021ab3b3102d4c4e565eddda95a3b38e_94f202f2eed746bb",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysrowsets",
+        "table": "tsf.events.md_82941fd5daaab3c1268e12588f84479779893ecbba94bf3209ac489a8f5a788f_d89de3fc3435d14a",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "syscerts",
+        "table": "tsf.events.md_82f2076aaacb35c75f11e8f59bb87381d75f9e0fc4c3e8ac675291937710aad1",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysobjkeycrypts",
+        "table": "tsf.events.md_869cb698f3406924f91a2c68277748315ea2b385f1094b8912a39bd7954ea8c4_12437ffcd61c0b21",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysscalartypes",
+        "table": "tsf.events.md_91e36837e408ad0cce5db368f6ba676b1aacde166bcd82f9103ec7830a062c0e_517ad12cb9acc1ab",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysclsobjs",
+        "table": "tsf.events.md_945831628e2505111022be30e5a497f638dfcbf16c1a18c6b50d296941bffeba_3451c9bebf4f35e3",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysrowsetrefs",
+        "table": "tsf.events.md_95bf02041d29975535f1a4600d7cab16d019b3302023bb01b9dad5f9f27bdc1b_67ae1c8c072a53fb",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "syscsrowgroups",
+        "table": "tsf.events.md_9810d1ba365c32f8fd49eef2e2a8741123c5e874097abfb0c160a64716fba3cf",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysextsources",
+        "table": "tsf.events.md_9c8777ab4bbce9e6c82251604633c60747ef56441f73ba0335866a4fd72a8d3d_e2a0df32b0c69bce",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysextfileformats",
+        "table": "tsf.events.md_9d070f44f12a6a7e08e174ed1aa301be784dbddcfde55da3837aabe624aad54f",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "syssingleobjrefs",
+        "table": "tsf.events.md_9f86a06bcdd12408fe4fd4d429841a611e991771e9c684d8d901408a6b1788f5_1465df43dd31ecf9",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysallocunits",
+        "table": "tsf.events.md_b35a146332ad531c867df57a670049a09a4a95c3a27b663b17eca9f6b1a431c4_ef0789ecb6ea09d8",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysbrickfiles",
+        "table": "tsf.events.md_b8e396ad669d0e4b2335c21dc98aa93ef9e52836f9b5f57f53bf97160c383c54_acabfbf28f0bfc3a",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysrscols",
+        "table": "tsf.events.md_bafac8c24438c74c5f29ac193d2019efe970b070ae8134ab473dade3af4635f3",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysseobjvalues",
+        "table": "tsf.events.md_c445989fe171e526fb250ca7fb58ec8ddd3d9183b1ee39b618bdd451e27d7c9d_16ded8cee443cb63",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysasymkeys",
+        "table": "tsf.events.md_d9111b7124699b4d7d80e55d651f608f31b4a04be3bb2da5180c8c4d0b60aed8",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysdesend",
+        "table": "tsf.events.md_dd20d4e15c0d6345f1fe2aff3941e49d64e7a5976a4690dad25424a63999d3a6_bccb1ca9bb6b818a",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysxsrvs",
+        "table": "tsf.events.md_eb2441c89995b76144d20a62813da949fef31037a279aa0072c6c975de0fc2d8",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysschobjs",
+        "table": "tsf.events.md_ecb9ff63f8ebbe76ab992a6a4f319a6492403e89c556ee4b7be0b83488362ef1_3ca39492840314bf",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysconvgroup",
+        "table": "tsf.events.md_ed29edad27c67e42cc65460cd6f9732bd4e8fc9e5c8c3a9cef358c02b5dc0dc3",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "sysobjvalues",
+        "table": "tsf.events.md_f2311d4638e98e52d2ea6187eb286b1a76d03bc1073b30730bc12d0e62448de0_d71c73b79aa806fb",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monactivedbxesessioneventactions",
+        "table": "tsf.events.monactivedbxesessioneventactions",
+        "interval": "00:01:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monactivedbxesessionevents",
+        "table": "tsf.events.monactivedbxesessionevents",
+        "interval": "00:01:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monactivedbxesessionobjectcolumns",
+        "table": "tsf.events.monactivedbxesessionobjectcolumns",
+        "interval": "00:01:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monactivedbxesessions",
+        "table": "tsf.events.monactivedbxesessions",
+        "interval": "00:01:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monactivedbxesessiontargets",
+        "table": "tsf.events.monactivedbxesessiontargets",
+        "interval": "00:01:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monactivexememory",
+        "table": "tsf.events.monactivexememory",
+        "interval": "04:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monactivexesessionbytes",
+        "table": "tsf.events.monactivexesessionbytes",
+        "interval": "04:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monactivexesessionevents",
+        "table": "tsf.events.monactivexesessionevents",
+        "interval": "04:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monactivexesessions",
+        "table": "tsf.events.monactivexesessions",
+        "interval": "12:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monactivexesessiontargets",
+        "table": "tsf.events.monactivexesessiontargets",
+        "interval": "04:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monanalyticselasticserverfeaturessnapshot",
+        "table": "tsf.events.monanalyticselasticserverfeaturessnapshot",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monanalyticselasticserverssnapshot",
+        "table": "tsf.events.monanalyticselasticserverssnapshot",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monanalyticselasticsevaadsnapshot",
+        "table": "tsf.events.monanalyticselasticsevaadsnapshot",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monanalyticselasticsrvsnapshotrhc",
+        "table": "tsf.events.monanalyticselasticsrvsnapshotrhc",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monanalyticslogicalserversnapshot",
+        "table": "tsf.events.monanalyticslogicalserversnapshot",
+        "interval": "06:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monanalyticsmisnapshotrhc",
+        "table": "tsf.events.monanalyticsmisnapshotrhc",
+        "interval": "00:15:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monanalyticsrpsnapshot",
+        "table": "tsf.events.monanalyticsrpsnapshot",
+        "interval": "00:15:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monarchivedbackups",
+        "table": "tsf.events.monarchivedbackups",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monautomatictuningstate",
+        "table": "tsf.events.monautomatictuningstate",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monazurecontainersnapshot",
+        "table": "tsf.events.monazurecontainersnapshot",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monazurefilesharesnapshot",
+        "table": "tsf.events.monazurefilesharesnapshot",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingdatabasesize",
+        "table": "tsf.events.monbillingdatabasesize",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingdatabasestatus2",
+        "table": "tsf.events.monbillingdatabasestatus2",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingdatabasestatus2100",
+        "table": "tsf.events.monbillingdatabasestatus2100",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingdatabasestatus2200",
+        "table": "tsf.events.monbillingdatabasestatus2200",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingdatabasetdstatus",
+        "table": "tsf.events.monbillingdatabasetdstatus",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingdatasync",
+        "table": "tsf.events.monbillingdatasync",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingdeactivatedlastknowndbsize",
+        "table": "tsf.events.monbillingdeactivatedlastknowndbsize",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingdeactivatedsizes2",
+        "table": "tsf.events.monbillingdeactivatedsizes2",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingelasticpooltdstatus",
+        "table": "tsf.events.monbillingelasticpooltdstatus",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingelasticserverstatus",
+        "table": "tsf.events.monbillingelasticserverstatus",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingelasticservertdstatus",
+        "table": "tsf.events.monbillingelasticservertdstatus",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillinghsmidatabasestorage",
+        "table": "tsf.events.monbillinghsmidatabasestorage",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingjobagentstatus",
+        "table": "tsf.events.monbillingjobagentstatus",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillinglowlatencydatabasestatus2",
+        "table": "tsf.events.monbillinglowlatencydatabasestatus2",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillinglowlatencyserverstatus2",
+        "table": "tsf.events.monbillinglowlatencyserverstatus2",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingltrbackup",
+        "table": "tsf.events.monbillingltrbackup",
+        "interval": "00:15:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingmanagedinstancepoolstatus",
+        "table": "tsf.events.monbillingmanagedinstancepoolstatus",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingmanagedserverstatus",
+        "table": "tsf.events.monbillingmanagedserverstatus",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingmitdperinstancestatus",
+        "table": "tsf.events.monbillingmitdperinstancestatus",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingmitdpervcorestatus",
+        "table": "tsf.events.monbillingmitdpervcorestatus",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingpitrbackupsize",
+        "table": "tsf.events.monbillingpitrbackupsize",
+        "interval": "00:20:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingpitrbackupsize100",
+        "table": "tsf.events.monbillingpitrbackupsize100",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingpitrbackupsize200",
+        "table": "tsf.events.monbillingpitrbackupsize200",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingpooleddatabasestatus2",
+        "table": "tsf.events.monbillingpooleddatabasestatus2",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingpooledvldbstatus",
+        "table": "tsf.events.monbillingpooledvldbstatus",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingpooledvldbstatus100",
+        "table": "tsf.events.monbillingpooledvldbstatus100",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingpooledvldbstatus200",
+        "table": "tsf.events.monbillingpooledvldbstatus200",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingresourcepoolstatus",
+        "table": "tsf.events.monbillingresourcepoolstatus",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingserverstatus2",
+        "table": "tsf.events.monbillingserverstatus2",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingservertdperinstancestatus",
+        "table": "tsf.events.monbillingservertdperinstancestatus",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingservertdstatus2",
+        "table": "tsf.events.monbillingservertdstatus2",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingsqldbvcorebackupsizes",
+        "table": "tsf.events.monbillingsqldbvcorebackupsizes",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingsubscriptionfeatures",
+        "table": "tsf.events.monbillingsubscriptionfeatures",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingvldbbackupstatus",
+        "table": "tsf.events.monbillingvldbbackupstatus",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingvldbpoolstatus",
+        "table": "tsf.events.monbillingvldbpoolstatus",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingvldbsize",
+        "table": "tsf.events.monbillingvldbsize",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingvldbstatus2",
+        "table": "tsf.events.monbillingvldbstatus2",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingvldbstatus2100",
+        "table": "tsf.events.monbillingvldbstatus2100",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monbillingvldbstatus2200",
+        "table": "tsf.events.monbillingvldbstatus2200",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "moncapacitydbsnapshot",
+        "table": "tsf.events.moncapacitydbsnapshot",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "moncapacitygroupsnapshot",
+        "table": "tsf.events.moncapacitygroupsnapshot",
+        "interval": "00:30:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "moncapacitysegmentsnapshot",
+        "table": "tsf.events.moncapacitysegmentsnapshot",
+        "interval": "00:30:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "moncapacitytenantsnapshot",
+        "table": "tsf.events.moncapacitytenantsnapshot",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "moncapacitytenantsnapshotv2",
+        "table": "tsf.events.moncapacitytenantsnapshotv2",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "moncapacityvldbcdsnapshot",
+        "table": "tsf.events.moncapacityvldbcdsnapshot",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "moncapacityvldbpssnapshot",
+        "table": "tsf.events.moncapacityvldbpssnapshot",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "moncapacityvldbxlsnapshot",
+        "table": "tsf.events.moncapacityvldbxlsnapshot",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monchangemanagedinstancepoolrequests",
+        "table": "tsf.events.monchangemanagedinstancepoolrequests",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monchangemanagedserverinstancereqs",
+        "table": "tsf.events.monchangemanagedserverinstancereqs",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "moncolumnstoredictionaries",
+        "table": "tsf.events.moncolumnstoredictionaries",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "moncolumnstoreobjectpool",
+        "table": "tsf.events.moncolumnstoreobjectpool",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "moncolumnstorerowgroupopstats",
+        "table": "tsf.events.moncolumnstorerowgroupopstats",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "moncolumnstorerowgroupphysicalstats",
+        "table": "tsf.events.moncolumnstorerowgroupphysicalstats_dace2b331d2ff0e1",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "moncolumnstorerowgroups",
+        "table": "tsf.events.moncolumnstorerowgroups_ace4d9d2cb04e198",
+        "interval": "06:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "moncolumnstoresegments",
+        "table": "tsf.events.moncolumnstoresegments",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monconfigapptypeoverrides",
+        "table": "tsf.events.monconfigapptypeoverrides",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monconfiglogicalserveroverrides",
+        "table": "tsf.events.monconfiglogicalserveroverrides",
+        "interval": "04:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monconnectivityfeaturesnapshot",
+        "table": "tsf.events.monconnectivityfeaturesnapshot",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "moncustommaintenanceorchestrators",
+        "table": "tsf.events.moncustommaintenanceorchestrators",
+        "interval": "00:20:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondatabaseabtests",
+        "table": "tsf.events.mondatabaseabtests",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondatabaseencryptionkeys",
+        "table": "tsf.events.mondatabaseencryptionkeys",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondatabaseencryptionkeysall",
+        "table": "tsf.events.mondatabaseencryptionkeysall",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondatabaseflightingtags",
+        "table": "tsf.events.mondatabaseflightingtags",
+        "interval": "02:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondatabasesecuritypolicies",
+        "table": "tsf.events.mondatabasesecuritypolicies",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondatabasesecuritypredicates",
+        "table": "tsf.events.mondatabasesecuritypredicates",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondataclassificationstats",
+        "table": "tsf.events.mondataclassificationstats",
+        "interval": "23:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondeploymentautomationinstances",
+        "table": "tsf.events.mondeploymentautomationinstances",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmclouddatabasewaitstats",
+        "table": "tsf.events.mondmclouddatabasewaitstats",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmcolumnencryptionenclave",
+        "table": "tsf.events.mondmcolumnencryptionenclave",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmcolumnencryptionenclaveoperationstats",
+        "table": "tsf.events.mondmcolumnencryptionenclaveoperationstats",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmcontinuouscopystatus",
+        "table": "tsf.events.mondmcontinuouscopystatus",
+        "interval": "00:01:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmdbfilespaceusage",
+        "table": "tsf.events.mondmdbfilespaceusage",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmdbhadrreplicastates",
+        "table": "tsf.events.mondmdbhadrreplicastates_5aad93c35a6f807b",
+        "interval": "00:01:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmdbmirroringconnections",
+        "table": "tsf.events.mondmdbmirroringconnections",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmdbresourcegovernance",
+        "table": "tsf.events.mondmdbresourcegovernance_77ac970a5c77d766",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmdbstatsproperties",
+        "table": "tsf.events.mondmdbstatsproperties",
+        "interval": "06:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmdbxtpcheckpointfiles",
+        "table": "tsf.events.mondmdbxtpcheckpointfiles",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmdbxtpcheckpointstats",
+        "table": "tsf.events.mondmdbxtpcheckpointstats",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmdbxtpgccyclestats",
+        "table": "tsf.events.mondmdbxtpgccyclestats",
+        "interval": "12:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmdbxtphashindexapproxstats",
+        "table": "tsf.events.mondmdbxtphashindexapproxstats",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmdbxtpindexstats",
+        "table": "tsf.events.mondmdbxtpindexstats",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmdbxtpmemoryconsumers",
+        "table": "tsf.events.mondmdbxtpmemoryconsumers",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmdbxtpnonclidxstats",
+        "table": "tsf.events.mondmdbxtpnonclidxstats",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmdbxtpobjectstats",
+        "table": "tsf.events.mondmdbxtpobjectstats",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmdbxtpoldesthktransactions",
+        "table": "tsf.events.mondmdbxtpoldesthktransactions",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmdbxtptablememorystats",
+        "table": "tsf.events.mondmdbxtptablememorystats",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmexeccachedplanssummary",
+        "table": "tsf.events.mondmexeccachedplanssummary",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmexecconnections",
+        "table": "tsf.events.mondmexecconnections",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmexecmemorygrants",
+        "table": "tsf.events.mondmexecmemorygrants",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmexecquerystats",
+        "table": "tsf.events.mondmexecquerystats",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmexecrequests",
+        "table": "tsf.events.mondmexecrequests",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmexecsessions",
+        "table": "tsf.events.mondmexecsessions",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmexternalauthentication",
+        "table": "tsf.events.mondmexternalauthentication",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmfabricnodehealth",
+        "table": "tsf.events.mondmfabricnodehealth_4648245e7e5a38e2",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmfabricnodemap",
+        "table": "tsf.events.mondmfabricnodemap_2772405189fc158c",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmiorbpexpagetable",
+        "table": "tsf.events.mondmiorbpexpagetable",
+        "interval": "00:15:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmiorbpexpagetablecountbydbid",
+        "table": "tsf.events.mondmiorbpexpagetablecountbydbid",
+        "interval": "00:15:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmiorbpexstats",
+        "table": "tsf.events.mondmiorbpexstats",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmiovirtualfilestats",
+        "table": "tsf.events.mondmiovirtualfilestats_ce7399318f095001",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmlogpoolconsumers",
+        "table": "tsf.events.mondmlogpoolconsumers_78a01242453fb127",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmosexceptionstats",
+        "table": "tsf.events.mondmosexceptionstats",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmosloadedmodules",
+        "table": "tsf.events.mondmosloadedmodules",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmosmemorycachehashtables",
+        "table": "tsf.events.mondmosmemorycachehashtables",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmosmemoryclerks",
+        "table": "tsf.events.mondmosmemoryclerks",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmossampledbufferdescriptors",
+        "table": "tsf.events.mondmossampledbufferdescriptors",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmoswaitstats",
+        "table": "tsf.events.mondmoswaitstats_aac89d05c3a7b603",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmresourcegovernorworkloadgroupvolumes",
+        "table": "tsf.events.mondmresourcegovernorworkloadgroupvolumes",
+        "interval": "00:15:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmsbsconnections",
+        "table": "tsf.events.mondmsbsconnections",
+        "interval": "00:30:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmtempdbfilespaceusage",
+        "table": "tsf.events.mondmtempdbfilespaceusage",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmtranactivetransactions",
+        "table": "tsf.events.mondmtranactivetransactions",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmxtpgcqueuestats",
+        "table": "tsf.events.mondmxtpgcqueuestats",
+        "interval": "12:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmxtpgcstats",
+        "table": "tsf.events.mondmxtpgcstats",
+        "interval": "12:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmxtpsysmemconsumers",
+        "table": "tsf.events.mondmxtpsysmemconsumers",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondmxtptransactionstats",
+        "table": "tsf.events.mondmxtptransactionstats",
+        "interval": "12:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondspmdatabasepolicysnapshot",
+        "table": "tsf.events.mondspmdatabasepolicysnapshot",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondspmsubscriptionpolicysnapshot",
+        "table": "tsf.events.mondspmsubscriptionpolicysnapshot",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondtainput",
+        "table": "tsf.events.mondtainput_1cd5d77403cabafb",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondtaprogress",
+        "table": "tsf.events.mondtaprogress_63da47d6dae190d4",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondtatuningresults",
+        "table": "tsf.events.mondtatuningresults_fd5847ab7a9ec03c",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondtatuningresultsparts",
+        "table": "tsf.events.mondtatuningresultsparts",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mondwiovirtualfilestats",
+        "table": "tsf.events.mondwiovirtualfilestats",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monelasticsans",
+        "table": "tsf.events.monelasticsans",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monelasticsanvolumegroups",
+        "table": "tsf.events.monelasticsanvolumegroups",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monelasticsanvolumes",
+        "table": "tsf.events.monelasticsanvolumes",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monelasticserversvnetfirewallrules",
+        "table": "tsf.events.monelasticserversvnetfirewallrules",
+        "interval": "00:30:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monextensibilitycounters",
+        "table": "tsf.events.monextensibilitycounters",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monextensibilityresourceusage",
+        "table": "tsf.events.monextensibilityresourceusage",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monfabricapplications",
+        "table": "tsf.events.monfabricapplications",
+        "interval": "02:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monfabricapplicationtypes",
+        "table": "tsf.events.monfabricapplicationtypes",
+        "interval": "02:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monfabricclusters",
+        "table": "tsf.events.monfabricclusters",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monfedauthprincipalcounts",
+        "table": "tsf.events.monfedauthprincipalcounts",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monfreemiumcontrollers",
+        "table": "tsf.events.monfreemiumcontrollers",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monfulltextactivecatalogs",
+        "table": "tsf.events.monfulltextactivecatalogs",
+        "interval": "00:20:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monfulltextfdhost",
+        "table": "tsf.events.monfulltextfdhost",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monfulltextindexfragment",
+        "table": "tsf.events.monfulltextindexfragment",
+        "interval": "00:20:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mongeodrfailovergroups",
+        "table": "tsf.events.mongeodrfailovergroups",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mongovernorresourcepools",
+        "table": "tsf.events.mongovernorresourcepools",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mongovernorworkloadgroups",
+        "table": "tsf.events.mongovernorworkloadgroups",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "mongovernorworkloadgroupsvolumetypes",
+        "table": "tsf.events.mongovernorworkloadgroupsvolumetypes",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "moninstancegroupssecretsrollover",
+        "table": "tsf.events.moninstancegroupssecretsrollover",
+        "interval": "12:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "moninternalsubscriptionssnapshot",
+        "table": "tsf.events.moninternalsubscriptionssnapshot",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monjobagentstatus",
+        "table": "tsf.events.monjobagentstatus",
+        "interval": "02:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monlinkedservermodsinfo",
+        "table": "tsf.events.monlinkedservermodsinfo",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monltrconfiguration",
+        "table": "tsf.events.monltrconfiguration",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monmanageddatabaseinfo",
+        "table": "tsf.events.monmanageddatabaseinfo_80b6a748920d36aa",
+        "interval": "00:30:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monmanageddatabases",
+        "table": "tsf.events.monmanageddatabases",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monmanagedinstancepools",
+        "table": "tsf.events.monmanagedinstancepools",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monmanagedserveraliases",
+        "table": "tsf.events.monmanagedserveraliases",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monmanagedserverinstances",
+        "table": "tsf.events.monmanagedserverinstances",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monmanagedservers",
+        "table": "tsf.events.monmanagedservers",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monmanagedserverstartstopschedules",
+        "table": "tsf.events.monmanagedserverstartstopschedules",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monmanagedserversubscriptionstatus",
+        "table": "tsf.events.monmanagedserversubscriptionstatus",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monmigrationengines",
+        "table": "tsf.events.monmigrationengines",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monphysicalinstaudithealth",
+        "table": "tsf.events.monphysicalinstaudithealth",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monprivateclustercapacitymanagement",
+        "table": "tsf.events.monprivateclustercapacitymanagement",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monprivateclusters",
+        "table": "tsf.events.monprivateclusters",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monprocessmanagedserveresanrequests",
+        "table": "tsf.events.monprocessmanagedserveresanrequests",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monqomemorygateways",
+        "table": "tsf.events.monqomemorygateways",
+        "interval": "00:15:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monqueryresourcesemaphores",
+        "table": "tsf.events.monqueryresourcesemaphores",
+        "interval": "00:15:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monrdfetoswiftmigrations",
+        "table": "tsf.events.monrdfetoswiftmigrations",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monregionalfeaturesnapshot",
+        "table": "tsf.events.monregionalfeaturesnapshot",
+        "interval": "00:30:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monreservedinstancestatus",
+        "table": "tsf.events.monreservedinstancestatus",
+        "interval": "02:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monrestorerequests",
+        "table": "tsf.events.monrestorerequests",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monserverdnsaliases",
+        "table": "tsf.events.monserverdnsaliases",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monserverflightingtags",
+        "table": "tsf.events.monserverflightingtags",
+        "interval": "02:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monsnapshotvdwbackendnodes",
+        "table": "tsf.events.monsnapshotvdwbackendnodes",
+        "interval": "00:30:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monsnapshotvdwbackendsqlinstances",
+        "table": "tsf.events.monsnapshotvdwbackendsqlinstances",
+        "interval": "00:30:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monsnapshotvdwdqps",
+        "table": "tsf.events.monsnapshotvdwdqps",
+        "interval": "00:30:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monsnapshotvdwfrontends",
+        "table": "tsf.events.monsnapshotvdwfrontends",
+        "interval": "00:30:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monsnapshotvdwfrontendsqlinstances",
+        "table": "tsf.events.monsnapshotvdwfrontendsqlinstances",
+        "interval": "00:30:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monsnapshotvdwpec",
+        "table": "tsf.events.monsnapshotvdwpec",
+        "interval": "00:30:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monsnapshotvdwpools",
+        "table": "tsf.events.monsnapshotvdwpools",
+        "interval": "00:30:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monsnapshotvdwpoolsecrets",
+        "table": "tsf.events.monsnapshotvdwpoolsecrets",
+        "interval": "00:30:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monsnapshotvdwsqlinstancessecrets",
+        "table": "tsf.events.monsnapshotvdwsqlinstancessecrets",
+        "interval": "00:30:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monsnapshotvdwvnetfirewallrules",
+        "table": "tsf.events.monsnapshotvdwvnetfirewallrules",
+        "interval": "00:30:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monsqlcmsindexusage",
+        "table": "tsf.events.monsqlcmsindexusage",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monssbmanagedinstancetransmissions",
+        "table": "tsf.events.monssbmanagedinstancetransmissions_9c63b0fd0801ca52",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monstorageaccountcontainersnapshot",
+        "table": "tsf.events.monstorageaccountcontainersnapshot",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monstoragesubscriptionsnapshot",
+        "table": "tsf.events.monstoragesubscriptionsnapshot",
+        "interval": "06:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monsubscriptionprovisioningjobs",
+        "table": "tsf.events.monsubscriptionprovisioningjobs",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monsubscriptionprovisioningmgmt",
+        "table": "tsf.events.monsubscriptionprovisioningmgmt",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monsystemcertificates",
+        "table": "tsf.events.monsystemcertificates",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "montcecolencryptionkey",
+        "table": "tsf.events.montcecolencryptionkey",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "montcecolumninfo",
+        "table": "tsf.events.montcecolumninfo_f5fbe77c97c5ce8c",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "montceenclavecolencryptionkey",
+        "table": "tsf.events.montceenclavecolencryptionkey",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "montceenclavemasterkeys",
+        "table": "tsf.events.montceenclavemasterkeys",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "montceenclaveusageinfo",
+        "table": "tsf.events.montceenclaveusageinfo",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "montcemasterkeys",
+        "table": "tsf.events.montcemasterkeys",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "montceusageinfo",
+        "table": "tsf.events.montceusageinfo",
+        "interval": "01:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "montdcmspolicysnapshot",
+        "table": "tsf.events.montdcmspolicysnapshot",
+        "interval": "12:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monupsertmanagedinstancepoolrequests",
+        "table": "tsf.events.monupsertmanagedinstancepoolrequests",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monupsertmanagedserverrequests",
+        "table": "tsf.events.monupsertmanagedserverrequests",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monupserttenantringrequests",
+        "table": "tsf.events.monupserttenantringrequests",
+        "interval": "00:10:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monvacmspolicysnapshot",
+        "table": "tsf.events.monvacmspolicysnapshot",
+        "interval": "12:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monvdwfrontenddiagnostics",
+        "table": "tsf.events.monvdwfrontenddiagnostics",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monvmssresizeoperations",
+        "table": "tsf.events.monvmssresizeoperations",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monvnetfirewallrules",
+        "table": "tsf.events.monvnetfirewallrules",
+        "interval": "00:30:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monwidmdbindexoperationalstats",
+        "table": "tsf.events.monwidmdbindexoperationalstats",
+        "interval": "1.00:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monwidmdbindexusagestats",
+        "table": "tsf.events.monwidmdbindexusagestats",
+        "interval": "12:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monwidmdbpartitionstats",
+        "table": "tsf.events.monwidmdbpartitionstats",
+        "interval": "12:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monwidmmissingindexes",
+        "table": "tsf.events.monwidmmissingindexes",
+        "interval": "03:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monwidmmissingindexesquery",
+        "table": "tsf.events.monwidmmissingindexesquery",
+        "interval": "03:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monwiindexfingerprints",
+        "table": "tsf.events.monwiindexfingerprints_37dac5600269c492",
+        "interval": "12:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monwisysextendedproperties",
+        "table": "tsf.events.monwisysextendedproperties_bfaea21709f89c26",
+        "interval": "12:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monwisysforeignkeycolumns",
+        "table": "tsf.events.monwisysforeignkeycolumns",
+        "interval": "12:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monwisysforeignkeys",
+        "table": "tsf.events.monwisysforeignkeys_99eb1fddf710d5ad",
+        "interval": "12:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monwisysindexcolumns",
+        "table": "tsf.events.monwisysindexcolumns_fc42b2a5e7bcfb6c",
+        "interval": "12:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monwisysindexes",
+        "table": "tsf.events.monwisysindexes_072b19cb77af3a7c",
+        "interval": "12:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "monwisysschemas",
+        "table": "tsf.events.monwisysschemas",
+        "interval": "12:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "piifedauthprincipals",
+        "table": "tsf.events.piifedauthprincipals",
+        "interval": "02:00:00",
+        "targets": [],
+        "provenance": []
+      },
+      {
+        "dataset": "piissbmanagedinstancetransmissions",
+        "table": "tsf.events.piissbmanagedinstancetransmissions_46240e384f9d92ee",
+        "interval": "00:05:00",
+        "targets": [],
+        "provenance": []
+      }
+    ]
+  }
 }

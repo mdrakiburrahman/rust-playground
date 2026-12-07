@@ -1,15 +1,24 @@
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 
 export const catalogFileName = 'arrowcol-dmv-catalog.json';
-const legacyFixture = 'projects/loadtest/schemas/sqlserver.sql';
-const catalogSource = 'tools/libs/arrowcol-sdk-gen/catalog/dmv-catalog.json';
+export const legacyFixture = 'projects/loadtest/schemas/sqlserver.sql';
+export const catalogSource = 'tools/libs/arrowcol-sdk-gen/catalog/dmv-catalog.json';
+export const collectorDdlFile = 'tools/libs/arrowcol-sdk-gen/catalog/dmvcollector.sql';
+export const collectorSourceKey = 'dsmaindev';
+const collectorRepository = 'DsMainDev';
+const collectorPath = 'Sql/xdb/Tools/DmvArrowContracts/arrowcol-dmv-catalog.json';
 const legacyFamily = 'sqlserver_dmv_v2';
 const viewFamily = 'dmv';
+const collectorFamily = 'dmvcollector';
 const identifier = /^[a-z_][a-z0-9_]*$/;
+const tableName = /^[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*$/;
 const catalogType = /^(?:STRING|BOOLEAN|SMALLINT|INT|BIGINT|FLOAT|DOUBLE|DATE|TIMESTAMP|DECIMAL\((\d{1,2}),(\d{1,2})\))$/;
-const interval = /^\d{2}:\d{2}:\d{2}$/;
+const interval = /^(?:\d+\.)?\d{2}:\d{2}:\d{2}$/;
+const snapshotKeys = ['family', 'dataset', 'table', 'interval', 'optional', 'targets', 'provenance', 'columns'];
+const snapshotColumnKeys = ['name', 'type', 'nullable'];
 
 const fixedScaleMetrics = new Set([
   'avg_cpu_percent',
@@ -57,12 +66,32 @@ interface ViewEntry {
   query?: string;
 }
 
+/** Per-dataset DmvCollector metadata that its DDL cannot express. */
+export interface CollectorEntry {
+  dataset: string;
+  table: string;
+  interval: string;
+  optional?: boolean;
+  targets: string[];
+  provenance: string[];
+}
+
+/** The synced copy of the DsMainDev DmvCollector catalog; columns live in `dmvcollector.sql`. */
+export interface CollectorSource {
+  repository: string;
+  path: string;
+  commit: string;
+  sha256: string;
+  datasets: CollectorEntry[];
+}
+
 export interface DmvCatalogSource {
   version: number;
   sources: Record<string, string>;
   identity: string[];
   families: Record<string, string[]>;
   views: ViewEntry[];
+  dmvcollector?: CollectorSource;
 }
 
 function ddl(table: string, columns: DmvColumn[]): string {
@@ -104,6 +133,108 @@ export function dmvDefinitions(source: string): Map<string, string> {
     [table, ddl(`telemetry.${legacyFamily}.${table}`, columns)]));
 }
 
+/** Parses canonical `CREATE TABLE` statements, exactly as `datasetDdl` writes them, keyed by table. */
+export function ddlTables(text: string): Map<string, DmvColumn[]> {
+  const tables = new Map<string, DmvColumn[]>();
+  const sql = text.replace(/\r\n/g, '\n').replace(/^--[^\n]*\n/gm, '').trim();
+  for (const statement of sql.split(';').map(part => part.trim()).filter(Boolean)) {
+    const match = /^CREATE TABLE (\S+) \(\n([\s\S]+)\n\) USING DELTA$/.exec(statement);
+    if (!match || !tableName.test(match[1])) throw new Error(`Unsupported DDL statement: ${statement.split('\n')[0]}`);
+    const [, table, body] = match;
+    if (tables.has(table)) throw new Error(`Duplicate DDL table ${table}`);
+    const columns = body.split(',\n').map(line => {
+      const field = /^ {4}(\S+) (\S+)( NOT NULL)?$/.exec(line);
+      if (!field || !identifier.test(field[1]) || !catalogType.test(field[2])) {
+        throw new Error(`Unsupported column in ${table}: ${line.trim()}`);
+      }
+      return { name: field[1], type: field[2], nullable: !field[3] };
+    });
+    if (ddl(table, columns) !== `${statement};\n`) throw new Error(`${table} is not canonical DDL`);
+    tables.set(table, columns);
+  }
+  return tables;
+}
+
+function collectorDatasets(source: CollectorSource | undefined, definitions: string): DmvDataset[] {
+  const tables = ddlTables(definitions);
+  const datasets = (source?.datasets ?? []).map(entry => {
+    const columns = tables.get(entry.table);
+    if (!identifier.test(entry.dataset) || !columns) {
+      throw new Error(`${collectorFamily}.${entry.dataset}: ${entry.table} has no DDL or is reused`);
+    }
+    tables.delete(entry.table);
+    return {
+      family: collectorFamily, dataset: entry.dataset, table: entry.table, interval: entry.interval,
+      optional: entry.optional ?? false, targets: entry.targets, provenance: entry.provenance, columns,
+    };
+  });
+  if (tables.size) throw new Error(`DDL tables without ${collectorFamily} metadata: ${[...tables.keys()].join(', ')}`);
+  return datasets;
+}
+
+/** Renders `dmvcollector.sql`: a provenance header, then one statement per dataset in catalog order. */
+export function collectorDdl(source: CollectorSource, datasets: { table: string; columns: DmvColumn[] }[]): string {
+  return [
+    `-- DmvCollector Delta tables synced from ${source.repository} ${source.path}`,
+    `-- at commit ${source.commit}, sha256 ${source.sha256}.`,
+    '-- Generated by the arrowcol-sdk-gen-tool:dmvcollector-sync target; do not edit by hand.',
+    '',
+    ...datasets.map(dataset => ddl(dataset.table, dataset.columns)),
+  ].join('\n');
+}
+
+export function collectorSourceText(source: CollectorSource): string {
+  return `${source.repository} ${source.path} at ${source.commit}, sha256 ${source.sha256}`;
+}
+
+/** Rebuilds the DsMainDev catalog bytes: two-space JSON with CRLF line breaks and a final LF. */
+export function collectorSnapshot(source: CollectorSource, definitions: string): string {
+  const datasets = collectorDatasets(source, definitions).map((dataset, index) => {
+    const { optional } = source.datasets[index];
+    return {
+      family: dataset.family, dataset: dataset.dataset, table: dataset.table, interval: dataset.interval,
+      ...(optional === undefined ? {} : { optional }), targets: dataset.targets, provenance: dataset.provenance,
+      columns: dataset.columns,
+    };
+  });
+  return `${JSON.stringify({ version: 1, datasets }, null, 2).replace(/\n/g, '\r\n')}\n`;
+}
+
+/** Converts a DsMainDev `arrowcol-dmv-catalog.json` into DDL plus metadata that rebuild it byte for byte. */
+export function importCollectorSnapshot(bytes: Buffer, commit: string): { source: CollectorSource; definitions: string } {
+  if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error(`commit must be a full 40-character ${collectorRepository} commit`);
+  const text = bytes.toString('utf8');
+  const parsed = JSON.parse(text) as { version: number; datasets: (CollectorEntry & { family: string; columns: DmvColumn[] })[] };
+  if (Object.keys(parsed).join() !== 'version,datasets' || parsed.version !== 1 || !Array.isArray(parsed.datasets)) {
+    throw new Error('Unsupported DmvCollector catalog');
+  }
+  for (const dataset of parsed.datasets) {
+    const unknown = [
+      ...Object.keys(dataset).filter(key => !snapshotKeys.includes(key)),
+      ...(dataset.columns ?? []).flatMap(column => Object.keys(column).filter(key => !snapshotColumnKeys.includes(key))),
+    ];
+    if (dataset.family !== collectorFamily || unknown.length) {
+      throw new Error(`Unsupported DmvCollector dataset ${dataset.dataset}: family ${dataset.family}, unknown keys ${unknown.join(', ')}`);
+    }
+  }
+  const source: CollectorSource = {
+    repository: collectorRepository, path: collectorPath, commit, sha256: createHash('sha256').update(bytes).digest('hex'),
+    datasets: parsed.datasets.map(({ dataset, table, interval, optional, targets, provenance }) =>
+      ({ dataset, table, interval, ...(optional === undefined ? {} : { optional }), targets, provenance })),
+  };
+  const definitions = collectorDdl(source, parsed.datasets);
+  if (collectorSnapshot(source, definitions) !== text) {
+    throw new Error('The DmvCollector catalog does not round-trip through DDL and metadata; its format changed');
+  }
+  return { source, definitions };
+}
+
+/** Formats `dmv-catalog.json`: two-space JSON with each string array on one line. */
+export function formatCatalogSource(source: DmvCatalogSource): string {
+  return `${JSON.stringify(source, null, 2).replace(/\[\n(\s+"[^\n]*"(?:,\n\s+"[^\n]*")*)\n\s+\]/g,
+    (_, items: string) => `[${items.split(',\n').map(item => item.trim()).join(', ')}]`)}\n`;
+}
+
 function parseColumn(view: string, text: string, alias?: string): DmvColumn {
   const [name, type, ...rest] = text.split(' ');
   if (rest.length || !identifier.test(name) || !catalogType.test(type ?? '')) {
@@ -119,7 +250,7 @@ function checkDataset(dataset: DmvDataset): DmvDataset {
     if (names.has(column.name)) throw new Error(`Duplicate column ${id}.${column.name}`);
     names.add(column.name);
   }
-  if (!interval.test(dataset.interval)) throw new Error(`${id}: interval must be hh:mm:ss`);
+  if (!interval.test(dataset.interval)) throw new Error(`${id}: interval must be [d.]hh:mm:ss`);
   if (dataset.query && (dataset.top || dataset.watermark || dataset.orderBy)) {
     throw new Error(`${id}: a verbatim query carries its own bounds`);
   }
@@ -129,12 +260,18 @@ function checkDataset(dataset: DmvDataset): DmvDataset {
   for (const column of [dataset.watermark, ...(dataset.orderBy?.split(', ').map(term => term.split(' ')[0]) ?? [])]) {
     if (column && !names.has(column)) throw new Error(`${id}: ordering column ${column} is not in the table`);
   }
-  if (!dataset.targets.length || !dataset.provenance.length) throw new Error(`${id}: targets and provenance are required`);
+  // DmvCollector metadata is kept exactly as DsMainDev publishes it; its origin is recorded in `sources`.
+  if (dataset.family !== collectorFamily && (!dataset.targets.length || !dataset.provenance.length)) {
+    throw new Error(`${id}: targets and provenance are required`);
+  }
   return dataset;
 }
 
-/** Every packaged dataset: the legacy family, the PaaS families and one table per public view. */
-export function dmvCatalog(fixture: string, source: DmvCatalogSource): DmvDataset[] {
+/**
+ * Every packaged dataset: the legacy family, the PaaS families, one table per public view and the
+ * DmvCollector tables synced from DsMainDev, whose columns come from `collectorDefinitions`.
+ */
+export function dmvCatalog(fixture: string, source: DmvCatalogSource, collectorDefinitions = ''): DmvDataset[] {
   if (source.version !== 1) throw new Error(`Unsupported DMV catalog source version ${source.version}`);
   const legacy = legacyTables(fixture);
   const provenance = [legacyFixture];
@@ -174,18 +311,22 @@ export function dmvCatalog(fixture: string, source: DmvCatalogSource): DmvDatase
       columns: [...keys, ...columns],
     });
   }
+  datasets.push(...collectorDatasets(source.dmvcollector, collectorDefinitions));
   const ids = new Set<string>();
+  const tables = new Set<string>();
   for (const dataset of datasets.map(checkDataset)) {
     const id = `${dataset.family}.${dataset.dataset}`;
-    if (ids.has(id)) throw new Error(`Duplicate DMV dataset ${id}`);
+    if (ids.has(id) || tables.has(dataset.table)) throw new Error(`Duplicate DMV dataset ${id} or table ${dataset.table}`);
     ids.add(id);
+    tables.add(dataset.table);
   }
   return datasets;
 }
 
 export function generateDmvPackageInputs(generator: string, root: string): void {
   const source = JSON.parse(readFileSync(catalogSource, 'utf8')) as DmvCatalogSource;
-  const datasets = dmvCatalog(readFileSync(legacyFixture, 'utf8'), source);
+  const collector = existsSync(collectorDdlFile) ? readFileSync(collectorDdlFile, 'utf8') : '';
+  const datasets = dmvCatalog(readFileSync(legacyFixture, 'utf8'), source, collector);
   const assets = join(root, 'assets');
   const ddlRoot = join(assets, 'arrow-ddl');
   const models = join(root, 'models');

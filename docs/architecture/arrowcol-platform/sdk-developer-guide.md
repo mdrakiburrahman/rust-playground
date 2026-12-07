@@ -89,12 +89,17 @@ The catalog source is
 [`dmv-catalog.json`](../../../tools/libs/arrowcol-sdk-gen/catalog/dmv-catalog.json).
 Its views, columns and projections come from public SQL Server documentation
 or released SQL Server 2025 metadata, recorded per entry as `provenance`.
+DmvCollector tables are synced from DsMainDev into
+[`dmvcollector.sql`](../../../tools/libs/arrowcol-sdk-gen/catalog/dmvcollector.sql)
+and the catalog's `dmvcollector` section, pinned by commit and SHA-256; see the
+[sync command](../../../tools/libs/arrowcol-sdk-gen/README.md).
 
 | Family | Tables | Contents |
 | --- | --- | --- |
 | `sqlserver_dmv_v2` | 32 | The existing schema-only fixture tables, unchanged |
 | `dmv` | 83 | One `telemetry.dmv.<view>` per view, with source, projection, `TOP`/`ORDER BY`, watermark, interval and `targets` (`sqlserver`, `sqldb_single_database`, `sqldb_elastic_pool`, `sqlmi`) |
 | `sqldb_single_database`, `sqldb_elastic_pool`, `sqlmi` | 25 | Explicit PaaS queries over public views |
+| `dmvcollector` | 276 | Schema-only DmvCollector tables under their DsMainDev `tsf.events` names and intervals; no key columns are added |
 
 | `Arrowcol.Dmv` API | Behaviour |
 | --- | --- |
