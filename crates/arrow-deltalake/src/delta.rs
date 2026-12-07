@@ -1051,6 +1051,65 @@ mod io_tests {
         Ok(())
     }
 
+    /// Scenario: default local-fsync staging publishes repeated batches to a remote table.
+    /// Guarantees: each uploaded local copy is removed before commit, which needs only the remote object.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remote_local_fsync_stage_removes_uploaded_copies() -> Result<()> {
+        let _fixture = CLOUD_STAGE_FIXTURE.lock().await;
+        let (_, session) = ready_stage_session().await?;
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let table = DeltaTable::open_connection_with_store(
+            Url::parse("abfss://data@fixture.dfs.core.windows.net/table/")?,
+            vec![],
+            None,
+            Some(Arc::clone(&session)),
+            Some(Arc::<object_store::memory::InMemory>::clone(&store)),
+        )?;
+        let input = input_batch()?;
+        for (version, identity) in [(1, "stream-a"), (2, "stream-b")] {
+            let mut writer = table
+                .new_file(input.schema())?
+                .with_transaction(identity.to_owned(), 1)?;
+            writer.write(&input).await?;
+            let staged = writer.stage().await?;
+            assert!(!staged.file.path.try_exists()?);
+            assert_eq!(table.commit_files(&[staged])?, version);
+        }
+        assert_eq!(fs::read_dir(&table.root)?.count(), 0);
+        session.close_after_drain_async().await?;
+        Ok(())
+    }
+
+    /// Scenario: the remote create for a local-fsync stage fails.
+    /// Guarantees: staging reports the failure without retaining the local copy.
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_cloud_stage_upload_removes_local_copy() -> Result<()> {
+        let _fixture = CLOUD_STAGE_FIXTURE.lock().await;
+        let (_, session) = ready_stage_session().await?;
+        let directory = tempfile::tempdir()?;
+        let table = DeltaTable::open(directory.path())?;
+        let input = input_batch()?;
+        let mut writer = table.new_file(input.schema())?;
+        writer.write(&input).await?;
+        drop(table);
+        let table = Arc::get_mut(&mut writer.table).context("unique stage table")?;
+        table.url = Url::parse("abfss://data@fixture.dfs.core.windows.net/table/")?;
+        table.store = Arc::new(PausedStagePut {
+            release_guard: Some(Duration::ZERO),
+            ..PausedStagePut::default()
+        });
+        table.session = Some(Arc::clone(&session));
+        let root = table.root.clone();
+        let error = writer.stage().await.err().context("unreleased upload staged")?;
+        session.close_after_drain_async().await?;
+        assert!(format!("{error:#}").contains("paused stage put"), "{error:#}");
+        assert!(
+            !fs::read_dir(root)?
+                .any(|entry| entry.is_ok_and(|entry| entry.path().extension() == Some("parquet".as_ref())))
+        );
+        Ok(())
+    }
+
     // These fixtures deliberately exhaust the process-wide upload slots.
     static CLOUD_STAGE_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     // Hang guard only: a timed-out barrier waiter still counts as arrived, so a short bound would
@@ -4620,8 +4679,8 @@ impl DeltaTable {
                 .map_err(|()| anyhow::anyhow!("invalid local table URL"))?;
             create_durable_local_root(&path)?
         } else {
-            // Staging is intentionally retained after ambiguous failures, never
-            // automatically removed on drop. VACUUM LITE cannot see these files.
+            // Each local file is removed once its upload attempt ends; commit and
+            // recovery use only the remote object. VACUUM LITE cannot see this root.
             let path = std::env::temp_dir().join(format!("arrowcol-stage-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&path)?;
             path
@@ -7120,8 +7179,9 @@ pub struct FileStageTimings {
     pub upload: Option<Duration>,
 }
 
-/// A finished Parquet file not yet visible in a Delta snapshot. Local file contents
+/// A finished Parquet file not yet visible in a Delta snapshot. Local-table file contents
 /// are durable; `before_commit` defers directory-entry durability until publication.
+/// Remote staging keeps only the uploaded object and the local file's modification time.
 pub struct StagedAppend {
     pub(crate) table: Arc<DeltaTable>,
     group_definition: Option<Arc<StagedDefinition>>,
@@ -7653,6 +7713,7 @@ impl DeltaFileWriter {
                 })
                 .await
                 .context("stage upload preparation worker failed")?;
+            let mut remote_modified = None;
             if let Some(path) = prepared? {
                 self.table.check_publication_async().await?;
                 let config = runtime_config()?;
@@ -7663,27 +7724,39 @@ impl DeltaFileWriter {
                 let store = Arc::clone(&table.store);
                 let source_path = file.path.clone();
                 let expected_bytes = file.bytes;
-                let upload_duration = spawn_shared_io(async move {
-                    let _table = table;
+                let (upload_duration, modified) = spawn_shared_io(async move {
                     let _upload_slot = upload_slot.context("remote staging has no upload admission slot")?;
-                    upload_staged_output(
-                        store,
-                        path,
-                        source_path,
-                        expected_bytes,
-                        upload_mode,
-                        upload_buffer_capacity,
-                        upload_request_concurrency,
-                    )
-                    .await
+                    let uploaded: Result<_> = async {
+                        let modified = tokio::fs::metadata(&source_path).await?.modified()?;
+                        let duration = upload_staged_output(
+                            store,
+                            path,
+                            source_path.clone(),
+                            expected_bytes,
+                            upload_mode,
+                            upload_buffer_capacity,
+                            upload_request_concurrency,
+                        )
+                        .await?;
+                        Ok((duration, modified))
+                    }
+                    .await;
+                    if let Err(error) = table.remove_stage_local(&source_path).await {
+                        tracing::warn!(
+                            failure = cleanup_failure_class(&error),
+                            "uploaded staged file retained: local cleanup failed"
+                        );
+                    }
+                    uploaded
                 })
                 .context("start stage upload task")?
                 .await
                 .context("stage upload task failed")?
                 .context("stage upload failed")?;
                 self.stage_timings.upload = Some(upload_duration);
+                remote_modified = Some(i64::try_from(modified.duration_since(UNIX_EPOCH)?.as_millis())?);
             }
-            (file, None)
+            (file, remote_modified)
         };
         self.table.check_publication_async().await?;
         Ok(StagedAppend {
