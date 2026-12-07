@@ -60,13 +60,16 @@ readiness and drain stay the same.
 | Checked before launch | Block-style YAML with literal values and exactly one of each listener: `listening_addr: 127.0.0.1:32310`, `admin_listening_addr: 127.0.0.1:32311`, `bind_address: 127.0.0.1:32312` (`engine.http_admin`), plus a catalog `endpoint: http://127.0.0.1:8817`. Anything else throws `InvalidDataException`. |
 | Checked by the collector | Node schemas and wiring. A rejected config fails `StartAsync` with the `logs/dataflow.log` tail. |
 | Environment | Inherited `ARROWCOL_*` variables are removed, so the collector receives only the key file. `ARROWCOL_DELTA_ROOT` and `ARROWCOL_PARTITION_GRANULARITY` are set only for the packaged config; write literal paths such as the WAL `path` (for example under `Root`). |
-| Drain | Keep `engine.shutdown_drain_timeout_seconds` below `DrainTimeout`. `StopAsync` still requires exit 0; a non-zero exit, such as one with undelivered backlog, throws after cleanup and leaves the WAL for replay. |
+| Cores | The supervisor passes only `--config`, so `policies.resources.core_allocation` in this file sets the number of receiver/exporter cores; the packaged config runs one. Raise `count` to run more. An engine acceptor hands each new Flight or admin connection to the core with the fewest open connections, and a connection stays on that core, so use independent client connections to spread load across them. |
+| Drain | Keep `engine.custom.dfe_host.shutdown_drain_timeout_seconds` below `DrainTimeout`. `StopAsync` still requires exit 0; a non-zero exit, such as one with undelivered backlog, throws after cleanup and leaves the WAL for replay. |
 | HTTPS forwarding | `endpoint: 'https://host:443'` negotiates HTTP/2 and verifies the chain and host name against the OS trust store only (Windows: the current user's logical `ROOT` store, which includes `LocalMachine\Root`); a process that sets `SSL_CERT_FILE` or `SSL_CERT_DIR` fails startup because those variables would replace that store. There is no insecure mode; install a private CA, or a self-signed `CA:FALSE` leaf with the host name in its SAN, in `LocalMachine\Root`. Without `durable_buffer` (default `native_quiver: false`, `flight` → `forward`), the local ACK is best-effort admission: a failed forward NACKs and that batch is not retried. Failures are logged at the default `warn` level, immediately and then at most once per minute, as `arrow_flight forwarding failed` with the `host:port`, a `transport`/`rpc`/`local` class and the gRPC code; `arrow_flight forwarding recovered` follows the first success. |
 
 ```yaml
 version: otel_dataflow/v1
 engine:
-  shutdown_drain_timeout_seconds: 60
+  custom:
+    dfe_host:
+      shutdown_drain_timeout_seconds: 60
   http_admin:
     bind_address: '127.0.0.1:32312'
 policies:
