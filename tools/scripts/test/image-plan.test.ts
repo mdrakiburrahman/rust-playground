@@ -315,6 +315,7 @@ interface PublishWorkflow {
     concurrency?: {
       'cancel-in-progress'?: boolean | string;
       group?: string;
+      queue?: string;
     };
     if?: string;
     needs?: string;
@@ -356,6 +357,7 @@ test('publish workflow discovers, smokes, publishes, and verifies the matrix wit
   assert.equal(workflow.concurrency, undefined);
   assert.equal(workflow.jobs.publish?.concurrency?.group, 'publish-image-${{ github.ref }}-${{ matrix.project }}');
   assert.equal(workflow.jobs.publish?.concurrency?.['cancel-in-progress'], false);
+  assert.equal(workflow.jobs.publish?.concurrency?.queue, 'max');
   assert.equal(workflow.jobs.publish?.needs, 'plan');
   assert.equal(workflow.jobs.publish?.permissions?.contents, 'read');
   assert.equal(workflow.jobs.publish?.permissions?.packages, 'write');

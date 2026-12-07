@@ -100,11 +100,14 @@ jobs:
     permissions:
       contents: read
       packages: write
-    # A superseded revision never enters this group, so a late plan cannot cancel
-    # or queue-replace a newer publisher. Publication is never cancelled midway.
+    # The plan's tip check can be stale by the time a job enters this group. The
+    # default single pending slot would let such a job replace a newer pending one,
+    # so every waiting job is kept and the in-job tip check skips the stale ones.
+    # Publication is never cancelled midway.
     concurrency:
       group: publish-image-${{ github.ref }}-${{ matrix.project }}
       cancel-in-progress: false
+      queue: max
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
