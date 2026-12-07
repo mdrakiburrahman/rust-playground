@@ -25,8 +25,13 @@ export const RETAINED_RUNTIME_IMAGE_PROJECTS = [
   'hello-world',
 ] as const;
 
+export const INFRASTRUCTURE_RUNTIME_IMAGE_PROJECTS = [
+  'arrowcol-sqlserver',
+] as const;
+
 export const PUBLISHED_RUNTIME_IMAGE_PROJECTS = [
   ...PRODUCTION_RUNTIME_IMAGE_PROJECTS,
+  ...INFRASTRUCTURE_RUNTIME_IMAGE_PROJECTS,
   ...RETAINED_RUNTIME_IMAGE_PROJECTS,
 ] as const;
 
@@ -55,6 +60,7 @@ export interface ImagePublication {
 
 export function createImagePublicationPlan(
   projects: Readonly<Record<string, ProjectConfiguration>>,
+  selectedProject?: string,
 ): readonly ImagePublication[] {
   const discovered = Object.entries(projects)
     .filter(([, project]) =>
@@ -69,7 +75,7 @@ export function createImagePublicationPlan(
     );
   }
 
-  return PUBLISHED_RUNTIME_IMAGE_PROJECTS.map((project) => {
+  const publications = PUBLISHED_RUNTIME_IMAGE_PROJECTS.map((project) => {
     if (!projectNamePattern.test(project)) {
       throw new Error(`Invalid runtime image project name: ${project}`);
     }
@@ -123,7 +129,7 @@ export function createImagePublicationPlan(
       ['dev'],
       `${project}:image tags`,
     );
-    if ((RETAINED_RUNTIME_IMAGE_PROJECTS as readonly string[]).includes(project)) {
+    if (!(PRODUCTION_RUNTIME_IMAGE_PROJECTS as readonly string[]).includes(project)) {
       requireStringArray(
         imageTarget.buildArgs,
         ['VCS_REF={gitSha}'],
@@ -207,6 +213,15 @@ export function createImagePublicationPlan(
       reference: expectedReference,
     };
   });
+
+  if (selectedProject === undefined) {
+    return publications;
+  }
+  const selected = publications.find(({ project }) => project === selectedProject);
+  if (selected === undefined) {
+    throw new Error(`Unknown runtime image project: ${selectedProject}.`);
+  }
+  return [selected];
 }
 
 function requireDockerTarget(
@@ -289,10 +304,14 @@ async function main(): Promise<void> {
   if (!output) {
     throw new Error('GITHUB_OUTPUT must be set.');
   }
+  const selectedProject = process.env.IMAGE_PUBLISH_PROJECT || undefined;
+  if (selectedProject !== undefined && process.env.IMAGE_PUBLISH_WINDOWS_ONLY === 'true') {
+    throw new Error('image_project and windows_only cannot be combined.');
+  }
   const graph = await createProjectGraphAsync();
   const projects =
     readProjectsConfigurationFromProjectGraph(graph).projects;
-  const include = createImagePublicationPlan(projects);
+  const include = createImagePublicationPlan(projects, selectedProject);
   appendFileSync(
     output,
     `matrix=${JSON.stringify({ include })}\n`,

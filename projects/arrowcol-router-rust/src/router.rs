@@ -95,6 +95,7 @@ impl ProductionRouter {
                 &ExternalRequest {
                     method: request.method.clone(),
                     path: request.uri.path().to_owned(),
+                    edge_assertion_verified: self.edge_verifier.verifies_edge_assertion(),
                 },
                 now,
             )
@@ -638,6 +639,7 @@ impl BackgroundService for RouterControlLoop {
                     Ok(report) => {
                         self.metrics.refresh(true);
                         self.metrics.lease_event("drain_started", report.drains_started);
+                        self.metrics.lease_event("renewal_completed", report.renewals_completed);
                         self.metrics
                             .lease_event("transfer_completed", report.transfers_completed);
                         self.metrics

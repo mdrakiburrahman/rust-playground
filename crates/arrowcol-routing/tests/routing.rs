@@ -6,9 +6,9 @@ use arrowcol_protocol::{
     TableName, UnixMillis,
 };
 use arrowcol_routing::{
-    CollectorRegistration, CollectorState, LeaseCas, LeaseClaim, LeaseKey, LeaseState, LeaseSuccession,
-    MemoryRoutingStore, RebalanceReport, RichPressureSnapshot, RouteSource, RoutingEngine, RoutingErrorKind,
-    RoutingLease, RoutingPolicy, RoutingStore, SubsystemState, TablePressure, rank_collectors,
+    CollectorRegistration, CollectorState, LeaseCas, LeaseClaim, LeaseKey, LeaseRenewal, LeaseState, LeaseSuccession,
+    LeaseTransfer, MemoryRoutingStore, RebalanceReport, RichPressureSnapshot, RouteSource, RoutingEngine,
+    RoutingErrorKind, RoutingLease, RoutingPolicy, RoutingStore, SubsystemState, TablePressure, rank_collectors,
 };
 
 const OAT_RUN_CONCURRENT: &str = "00000000-0000-0000-0000-000000000001";
@@ -2474,4 +2474,443 @@ async fn registration_refresh_keeps_published_pressure_for_new_claims() {
         .await
         .unwrap_or_else(|error| panic!("claim after registration refresh: {error}"));
     assert_eq!(route.source, RouteSource::LeaseClaim);
+}
+
+fn renewal(lease: &RoutingLease, now: u64, expires: u64) -> LeaseRenewal {
+    LeaseRenewal {
+        key: lease.key.clone(),
+        expected_version: lease.lease_version,
+        now_unix_ms: millis(now),
+        expires_at_unix_ms: millis(expires),
+    }
+}
+
+async fn claimed_lease(store: &MemoryRoutingStore, holder: CollectorInstanceId) -> RoutingLease {
+    store
+        .claim_lease(&LeaseClaim {
+            key: LeaseKey::new(ImplementationPool::Dataflow, table()),
+            candidate_instance_id: holder,
+            now_unix_ms: millis(100_001),
+            expires_at_unix_ms: millis(130_001),
+            minimum_snapshot_at_unix_ms: millis(99_000),
+            distinct_table_owners: false,
+        })
+        .await
+        .unwrap_or_else(|error| panic!("claim lease: {error}"))
+}
+
+async fn stored_lease(store: &MemoryRoutingStore, key: &LeaseKey) -> RoutingLease {
+    store
+        .load_view(millis(100_002))
+        .await
+        .unwrap_or_else(|error| panic!("load view: {error}"))
+        .leases
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| panic!("lease must exist"))
+}
+
+async fn assert_renewal_rejected(store: &MemoryRoutingStore, request: &LeaseRenewal, kind: RoutingErrorKind) {
+    let before = stored_lease(store, &request.key).await;
+    let Err(error) = store.renew_lease(request).await else {
+        panic!("renewal must be rejected: {request:?}");
+    };
+    assert_eq!(error.kind(), kind, "{request:?}");
+    assert_eq!(stored_lease(store, &request.key).await, before);
+}
+
+async fn publish_fresh_pressure(store: &MemoryRoutingStore, collectors: [CollectorInstanceId; 2], observed_at: u64) {
+    for collector in collectors {
+        store
+            .publish_pressure(&snapshot(collector, observed_at, 1_000, 0))
+            .await
+            .unwrap_or_else(|error| panic!("publish fresh pressure: {error}"));
+    }
+}
+
+/// Scenario: an active lease is renewed by its holder before it expires.
+/// Guarantees: the lease keeps its ID, holder, epoch, and issue time while its
+/// version, renewal time, and expiry advance, so fenced work admitted under it
+/// stays valid.
+#[tokio::test]
+async fn renewal_extends_expiry_and_preserves_lease_lineage() {
+    let (store, first, _) = seeded_store().await;
+    let lease = claimed_lease(&store, first).await;
+
+    let renewed = store
+        .renew_lease(&renewal(&lease, 120_000, 150_000))
+        .await
+        .unwrap_or_else(|error| panic!("renew lease: {error}"));
+
+    assert_eq!(renewed.lease_id, lease.lease_id);
+    assert_eq!(renewed.holder_instance_id, lease.holder_instance_id);
+    assert_eq!(renewed.fencing_epoch.get(), lease.fencing_epoch.get());
+    assert_eq!(renewed.issued_at_unix_ms, lease.issued_at_unix_ms);
+    assert_eq!(renewed.state, LeaseState::Active);
+    assert_eq!(renewed.lease_version, lease.lease_version + 1);
+    assert_eq!(renewed.renewed_at_unix_ms, millis(120_000));
+    assert_eq!(renewed.expires_at_unix_ms, millis(150_000));
+    assert_eq!(stored_lease(&store, &lease.key).await, renewed);
+}
+
+/// Scenario: renewals race a version change, follow an expiry or drain, fail to
+/// extend the lease, or carry an empty window.
+/// Guarantees: every request is rejected without mutating the stored lease, and
+/// an expired lease can only be reissued through the normal claim path.
+#[tokio::test]
+async fn renewal_rejects_stale_expired_draining_and_non_extending_requests() {
+    let (store, first, _) = seeded_store().await;
+    let lease = claimed_lease(&store, first).await;
+
+    let mut stale = renewal(&lease, 120_000, 150_000);
+    stale.expected_version += 1;
+    assert_renewal_rejected(&store, &stale, RoutingErrorKind::Conflict).await;
+    assert_renewal_rejected(&store, &renewal(&lease, 130_001, 160_000), RoutingErrorKind::Conflict).await;
+    assert_renewal_rejected(&store, &renewal(&lease, 120_000, 130_001), RoutingErrorKind::Conflict).await;
+    assert_renewal_rejected(
+        &store,
+        &renewal(&lease, 120_000, 120_000),
+        RoutingErrorKind::InvalidConfiguration,
+    )
+    .await;
+
+    let draining = store
+        .begin_lease_drain(&LeaseCas {
+            key: lease.key.clone(),
+            expected_version: lease.lease_version,
+            now_unix_ms: millis(110_000),
+        })
+        .await
+        .unwrap_or_else(|error| panic!("begin drain: {error}"));
+    assert_renewal_rejected(
+        &store,
+        &renewal(&draining, 120_000, 150_000),
+        RoutingErrorKind::Conflict,
+    )
+    .await;
+}
+
+/// Scenario: a healthy holder keeps its only table lease while the router
+/// control loop runs past the lease's original expiry.
+/// Guarantees: the lease is renewed once, only after half its TTL has elapsed,
+/// and new streams keep routing to the same lease ID and epoch from the cache
+/// after the original expiry without another claim.
+#[tokio::test]
+async fn rebalance_renews_healthy_lease_so_it_outlives_its_original_expiry() {
+    let (store, first, second) = seeded_store().await;
+    let engine_store: Arc<dyn RoutingStore> = Arc::<MemoryRoutingStore>::clone(&store);
+    let engine = RoutingEngine::new(engine_store, RoutingPolicy::default())
+        .unwrap_or_else(|error| panic!("create engine: {error}"));
+    engine
+        .refresh(millis(100_000))
+        .await
+        .unwrap_or_else(|error| panic!("refresh: {error}"));
+    let original = engine
+        .route_ingest(&metadata(), millis(100_001))
+        .await
+        .unwrap_or_else(|error| panic!("initial assignment: {error}"))
+        .lease
+        .unwrap_or_else(|| panic!("assignment carries its lease"));
+    assert_eq!(original.expires_at_unix_ms, millis(130_001));
+
+    publish_fresh_pressure(&store, [first, second], 105_000).await;
+    let early = engine
+        .rebalance(millis(105_001))
+        .await
+        .unwrap_or_else(|error| panic!("early rebalance: {error}"));
+    assert_eq!(early.renewals_completed, 0);
+    assert_eq!(store.operation_counts().renew, 0);
+
+    publish_fresh_pressure(&store, [first, second], 118_000).await;
+    let due = engine
+        .rebalance(millis(118_001))
+        .await
+        .unwrap_or_else(|error| panic!("due rebalance: {error}"));
+    assert_eq!(due.renewals_completed, 1);
+
+    publish_fresh_pressure(&store, [first, second], 134_900).await;
+    engine
+        .refresh(millis(134_900))
+        .await
+        .unwrap_or_else(|error| panic!("refresh after original expiry: {error}"));
+    let routed = engine
+        .route_ingest(&metadata(), millis(135_000))
+        .await
+        .unwrap_or_else(|error| panic!("route after original expiry: {error}"));
+    assert_eq!(routed.source, RouteSource::CachedLease);
+    let renewed = routed.lease.unwrap_or_else(|| panic!("assignment carries its lease"));
+    assert_eq!(renewed.lease_id, original.lease_id);
+    assert_eq!(renewed.fencing_epoch.get(), original.fencing_epoch.get());
+    assert_eq!(renewed.holder_instance_id, original.holder_instance_id);
+    assert_eq!(renewed.expires_at_unix_ms, millis(148_001));
+    assert_eq!(store.operation_counts().claim_lease, 1);
+}
+
+/// Scenario: the holder of a lease that is due for renewal has failed and no
+/// replacement exists.
+/// Guarantees: the control loop does not renew the lease, so it lapses and the
+/// normal claim path can reassign the table.
+#[tokio::test]
+async fn rebalance_does_not_renew_a_lease_held_by_a_failed_collector() {
+    let (store, first, second) = seeded_store().await;
+    let engine_store: Arc<dyn RoutingStore> = Arc::<MemoryRoutingStore>::clone(&store);
+    let engine = RoutingEngine::new(engine_store, RoutingPolicy::default())
+        .unwrap_or_else(|error| panic!("create engine: {error}"));
+    engine
+        .refresh(millis(100_000))
+        .await
+        .unwrap_or_else(|error| panic!("refresh: {error}"));
+    engine
+        .route_ingest(&metadata(), millis(100_001))
+        .await
+        .unwrap_or_else(|error| panic!("initial assignment: {error}"));
+    for collector in [first, second] {
+        store
+            .set_collector_state(collector, CollectorState::Failed, millis(118_000))
+            .await
+            .unwrap_or_else(|error| panic!("fail collector: {error}"));
+    }
+
+    let report = engine
+        .rebalance(millis(118_001))
+        .await
+        .unwrap_or_else(|error| panic!("rebalance: {error}"));
+    assert_eq!(report.renewals_completed, 0);
+    assert_eq!(store.operation_counts().renew, 0);
+}
+
+/// Scenario: the router control loop runs every second, as in production, for
+/// two and a half lease lifetimes while the only holder keeps heartbeating and
+/// publishing pressure.
+/// Guarantees: the table keeps one lease ID and epoch across several renewals,
+/// each renewal comes only after half the lifetime has elapsed, the lease is
+/// never expired when a stream arrives, and no stream needs a new claim.
+#[tokio::test]
+async fn periodic_rebalance_keeps_one_lease_lineage_across_several_lease_lifetimes() {
+    const TTL_MS: u64 = 3_600_000;
+    const TICK_MS: u64 = 1_000;
+    const START_MS: u64 = 100_000;
+    let (store, first, second) = seeded_store().await;
+    let engine_store: Arc<dyn RoutingStore> = Arc::<MemoryRoutingStore>::clone(&store);
+    let policy = RoutingPolicy {
+        lease_ttl_ms: TTL_MS,
+        ..RoutingPolicy::default()
+    };
+    let engine = RoutingEngine::new(engine_store, policy).unwrap_or_else(|error| panic!("create engine: {error}"));
+    engine
+        .refresh(millis(START_MS))
+        .await
+        .unwrap_or_else(|error| panic!("refresh: {error}"));
+    let original = engine
+        .route_ingest(&metadata(), millis(START_MS + 1))
+        .await
+        .unwrap_or_else(|error| panic!("initial assignment: {error}"))
+        .lease
+        .unwrap_or_else(|| panic!("assignment carries its lease"));
+
+    let mut renewed_at = Vec::new();
+    for tick in 1..=(TTL_MS * 5 / 2 / TICK_MS) {
+        let now = START_MS + tick * TICK_MS;
+        for collector in [first, second] {
+            store
+                .heartbeat_collector(collector, millis(now), millis(now + 30_000))
+                .await
+                .unwrap_or_else(|error| panic!("heartbeat: {error}"));
+            store
+                .publish_pressure(&snapshot(collector, now, 1_000, 0))
+                .await
+                .unwrap_or_else(|error| panic!("publish pressure: {error}"));
+        }
+        let report = engine
+            .rebalance(millis(now))
+            .await
+            .unwrap_or_else(|error| panic!("rebalance at {now}: {error}"));
+        assert_eq!(report.conflicts, 0, "at {now}");
+        renewed_at.extend((report.renewals_completed > 0).then_some(now));
+
+        let routed = engine
+            .route_ingest(&metadata(), millis(now))
+            .await
+            .unwrap_or_else(|error| panic!("route at {now}: {error}"));
+        assert_eq!(routed.source, RouteSource::CachedLease, "at {now}");
+        let lease = routed.lease.unwrap_or_else(|| panic!("assignment carries its lease"));
+        assert_eq!(lease.lease_id, original.lease_id, "at {now}");
+        assert_eq!(lease.fencing_epoch.get(), original.fencing_epoch.get(), "at {now}");
+        assert_eq!(lease.holder_instance_id, original.holder_instance_id, "at {now}");
+        assert!(lease.expires_at_unix_ms > millis(now), "at {now}");
+    }
+
+    assert_eq!(renewed_at, [1_901_000, 3_701_000, 5_501_000, 7_301_000]);
+    assert!(renewed_at.iter().any(|&at| millis(at) > original.expires_at_unix_ms));
+    assert_eq!(store.operation_counts().claim_lease, 1);
+}
+
+/// Scenario: a renewal and a drain are both computed from the same lease
+/// version, in either commit order.
+/// Guarantees: exactly one wins, the loser is a conflict that leaves the
+/// winner's lease intact, and a renewal can never undo a drain.
+#[tokio::test]
+async fn renewal_and_drain_computed_from_one_version_commit_exactly_one() {
+    let (store, first, _) = seeded_store().await;
+    let lease = claimed_lease(&store, first).await;
+    let drain = LeaseCas {
+        key: lease.key.clone(),
+        expected_version: lease.lease_version,
+        now_unix_ms: millis(120_001),
+    };
+    let renewed = store
+        .renew_lease(&renewal(&lease, 120_000, 150_000))
+        .await
+        .unwrap_or_else(|error| panic!("renew lease: {error}"));
+    let Err(error) = store.begin_lease_drain(&drain).await else {
+        panic!("a drain built from the pre-renewal version must conflict");
+    };
+    assert_eq!(error.kind(), RoutingErrorKind::Conflict);
+    assert_eq!(stored_lease(&store, &lease.key).await, renewed);
+
+    let (store, first, _) = seeded_store().await;
+    let lease = claimed_lease(&store, first).await;
+    let draining = store
+        .begin_lease_drain(&LeaseCas {
+            key: lease.key.clone(),
+            expected_version: lease.lease_version,
+            now_unix_ms: millis(120_000),
+        })
+        .await
+        .unwrap_or_else(|error| panic!("begin drain: {error}"));
+    assert_renewal_rejected(&store, &renewal(&lease, 120_001, 150_000), RoutingErrorKind::Conflict).await;
+    assert_eq!(stored_lease(&store, &lease.key).await, draining);
+}
+
+/// Scenario: a renewal computed for a holder arrives after its lease was
+/// drained and transferred to another collector.
+/// Guarantees: the stale renewal cannot extend the new owner's lease, and the
+/// new owner's own renewal keeps the transferred lease ID, holder, and epoch.
+#[tokio::test]
+async fn stale_renewal_cannot_extend_a_transferred_lease() {
+    let (store, first, second) = seeded_store().await;
+    let lease = claimed_lease(&store, first).await;
+    let draining = store
+        .begin_lease_drain(&LeaseCas {
+            key: lease.key.clone(),
+            expected_version: lease.lease_version,
+            now_unix_ms: millis(110_000),
+        })
+        .await
+        .unwrap_or_else(|error| panic!("begin drain: {error}"));
+    store
+        .publish_pressure(&drained_snapshot(first, 110_001, 1_000))
+        .await
+        .unwrap_or_else(|error| panic!("publish drained pressure: {error}"));
+    store
+        .publish_pressure(&snapshot(second, 110_001, 1_000, 0))
+        .await
+        .unwrap_or_else(|error| panic!("publish candidate pressure: {error}"));
+    let transferred = store
+        .transfer_drained_lease(&LeaseTransfer {
+            key: lease.key.clone(),
+            expected_version: draining.lease_version,
+            candidate_instance_id: second,
+            now_unix_ms: millis(110_002),
+            expires_at_unix_ms: millis(140_002),
+            minimum_snapshot_at_unix_ms: millis(110_001),
+            distinct_table_owners: false,
+        })
+        .await
+        .unwrap_or_else(|error| panic!("transfer drained lease: {error}"));
+    assert_eq!(transferred.holder_instance_id, second);
+
+    assert_renewal_rejected(&store, &renewal(&lease, 120_000, 150_000), RoutingErrorKind::Conflict).await;
+    assert_renewal_rejected(
+        &store,
+        &renewal(&draining, 120_000, 150_000),
+        RoutingErrorKind::Conflict,
+    )
+    .await;
+
+    let renewed = store
+        .renew_lease(&renewal(&transferred, 120_000, 150_000))
+        .await
+        .unwrap_or_else(|error| panic!("renew transferred lease: {error}"));
+    assert_eq!(renewed.lease_id, transferred.lease_id);
+    assert_eq!(renewed.holder_instance_id, second);
+    assert_eq!(renewed.fencing_epoch, transferred.fencing_epoch);
+}
+
+/// Scenario: several renewals with different expiries are computed from the
+/// same lease version and committed concurrently, then a later renewal tries
+/// to shorten the winner's expiry.
+/// Guarantees: exactly one commits, the stored expiry is the winner's, and an
+/// earlier expiry can never replace a later one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_renewals_commit_one_winner_and_never_shorten_expiry() {
+    let (store, first, _) = seeded_store().await;
+    let lease = claimed_lease(&store, first).await;
+    let mut attempts = tokio::task::JoinSet::new();
+    for expires in [140_000, 150_000, 160_000, 170_000] {
+        let store = Arc::clone(&store);
+        let request = renewal(&lease, 120_000, expires);
+        attempts.spawn(async move { store.renew_lease(&request).await });
+    }
+    let mut winners = Vec::new();
+    while let Some(attempt) = attempts.join_next().await {
+        match attempt.unwrap_or_else(|error| panic!("renewal task: {error}")) {
+            Ok(renewed) => winners.push(renewed),
+            Err(error) => assert_eq!(error.kind(), RoutingErrorKind::Conflict),
+        }
+    }
+    assert_eq!(winners.len(), 1);
+    let stored = stored_lease(&store, &lease.key).await;
+    assert_eq!(stored, winners[0]);
+    assert_eq!(stored.lease_version, lease.lease_version + 1);
+
+    let shorter = renewal(&stored, 121_000, stored.expires_at_unix_ms.get() - 1);
+    assert_renewal_rejected(&store, &shorter, RoutingErrorKind::Conflict).await;
+}
+
+/// Scenario: two router replicas run their control loops concurrently while
+/// the one holder's lease is due for renewal.
+/// Guarantees: the lease is renewed exactly once with its lineage preserved, so
+/// replicas never stack renewals or leave the table without a valid lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_router_replicas_renew_a_due_lease_once() {
+    let (store, first, second) = seeded_store().await;
+    let engines: Vec<Arc<RoutingEngine>> = (0..2)
+        .map(|_| {
+            let engine_store: Arc<dyn RoutingStore> = Arc::<MemoryRoutingStore>::clone(&store);
+            Arc::new(
+                RoutingEngine::new(engine_store, RoutingPolicy::default())
+                    .unwrap_or_else(|error| panic!("create engine: {error}")),
+            )
+        })
+        .collect();
+    engines[0]
+        .refresh(millis(100_000))
+        .await
+        .unwrap_or_else(|error| panic!("refresh: {error}"));
+    let original = engines[0]
+        .route_ingest(&metadata(), millis(100_001))
+        .await
+        .unwrap_or_else(|error| panic!("initial assignment: {error}"))
+        .lease
+        .unwrap_or_else(|| panic!("assignment carries its lease"));
+    publish_fresh_pressure(&store, [first, second], 118_000).await;
+
+    let mut passes = tokio::task::JoinSet::new();
+    for engine in &engines {
+        let engine = Arc::clone(engine);
+        passes.spawn(async move { engine.rebalance(millis(118_001)).await });
+    }
+    let mut renewals = 0;
+    while let Some(pass) = passes.join_next().await {
+        let report = pass
+            .unwrap_or_else(|error| panic!("rebalance task: {error}"))
+            .unwrap_or_else(|error| panic!("rebalance: {error}"));
+        renewals += report.renewals_completed;
+    }
+    assert_eq!(renewals, 1);
+    let stored = stored_lease(&store, &original.key).await;
+    assert_eq!(stored.lease_id, original.lease_id);
+    assert_eq!(stored.fencing_epoch, original.fencing_epoch);
+    assert_eq!(stored.lease_version, original.lease_version + 1);
 }

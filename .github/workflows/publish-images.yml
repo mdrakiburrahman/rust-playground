@@ -15,7 +15,7 @@ on:
       - projects/loadtest/schemas/sqlserver.sql
       - projects/kusto-explorer/**
       - infra/docker/**
-      - projects/arrowcol-infra/migrations/**
+      - projects/arrowcol-infra/**
       - submodules/otel-arrow
       - submodules/otel-arrow/**
       - Cargo.lock
@@ -36,27 +36,28 @@ on:
         description: Build and publish only the ArrowCol Windows x64 runtime
         type: boolean
         default: false
+      image_project:
+        description: Publish one runtime image project (empty publishes the full matrix; incompatible with windows_only)
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
-concurrency:
-  group: publish-images-${{ github.ref }}${{ inputs.windows_only && '-windows-only' || '' }}
-  cancel-in-progress: ${{ !inputs.windows_only }}
-
 jobs:
   arrowcol-windows:
-    if: github.event_name == 'workflow_dispatch' && inputs.windows_only
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_only && !inputs.image_project
     permissions:
       contents: write
     uses: ./.github/workflows/publish-arrowcol-windows.yml
 
   plan:
-    if: github.event_name != 'workflow_dispatch' || inputs.windows_only == false
+    if: github.event_name != 'workflow_dispatch' || inputs.windows_only == false || inputs.image_project != ''
     name: Discover publishable runtime images
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
+      current: ${{ steps.revision.outputs.current }}
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - name: Check out repository
@@ -77,16 +78,36 @@ jobs:
 
       - name: Discover and validate the image matrix
         id: plan
+        env:
+          IMAGE_PUBLISH_PROJECT: ${{ inputs.image_project }}
+          IMAGE_PUBLISH_WINDOWS_ONLY: ${{ inputs.windows_only }}
         run: npx --no-install nx run tools-scripts:image-publish-plan
+
+      - name: Check that this revision is still the branch tip
+        id: revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REGISTRY_BRANCH: ${{ github.ref_name }}
+          REGISTRY_SHA: ${{ github.sha }}
+        run: npx --no-install tsx tools/scripts/src/registry.ts current --github-output "$GITHUB_OUTPUT"
 
   publish:
     name: Publish ${{ matrix.project }}
     needs: plan
+    if: needs.plan.outputs.current == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
       contents: read
       packages: write
+    # The plan's tip check can be stale by the time a job enters this group. The
+    # default single pending slot would let such a job replace a newer pending one,
+    # so every waiting job is kept and the in-job tip check skips the stale ones.
+    # Publication is never cancelled midway.
+    concurrency:
+      group: publish-image-${{ github.ref }}-${{ matrix.project }}
+      cancel-in-progress: false
+      queue: max
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -158,8 +179,22 @@ jobs:
             );
           ' "target/images/${IMAGE_PROJECT}-tags.json"
 
+      - name: Confirm the revision is still the branch tip
+        id: revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REGISTRY_BRANCH: ${{ github.ref_name }}
+          REGISTRY_SHA: ${{ github.sha }}
+        run: npx --no-install tsx tools/scripts/src/registry.ts current --github-output "$GITHUB_OUTPUT"
+
+      - name: Skip publication of a superseded revision
+        if: steps.revision.outputs.current != 'true'
+        env:
+          REGISTRY_BRANCH: ${{ github.ref_name }}
+        run: echo "::notice::A newer revision is now the tip of ${REGISTRY_BRANCH}; nothing was published from this run."
+
       - name: Publish branch, SHA, and latest tags
-        if: github.ref == 'refs/heads/main'
+        if: steps.revision.outputs.current == 'true' && github.ref == 'refs/heads/main'
         env:
           IMAGE_PROJECT: ${{ matrix.project }}
           REGISTRY_BRANCH: ${{ github.ref_name }}
@@ -167,7 +202,7 @@ jobs:
         run: npx --no-install nx run "$IMAGE_PROJECT:publish:main"
 
       - name: Publish branch and SHA tags
-        if: github.ref != 'refs/heads/main'
+        if: steps.revision.outputs.current == 'true' && github.ref != 'refs/heads/main'
         env:
           IMAGE_PROJECT: ${{ matrix.project }}
           REGISTRY_BRANCH: ${{ github.ref_name }}
@@ -175,6 +210,7 @@ jobs:
         run: npx --no-install nx run "$IMAGE_PROJECT:publish"
 
       - name: Verify the deterministic publication manifest
+        if: steps.revision.outputs.current == 'true'
         env:
           IMAGE_PROJECT: ${{ matrix.project }}
           IMAGE_REFERENCE: ${{ matrix.reference }}
@@ -199,6 +235,7 @@ jobs:
           '
 
       - name: Verify immutable SHA manifest
+        if: steps.revision.outputs.current == 'true'
         env:
           REGISTRY_ENVIRONMENT: ci
           REGISTRY_IMAGE: ${{ matrix.image }}
@@ -207,6 +244,7 @@ jobs:
         run: npx --no-install nx run tools-scripts:registry-manifest
 
       - name: Verify branch manifest
+        if: steps.revision.outputs.current == 'true'
         env:
           REGISTRY_ENVIRONMENT: ci
           REGISTRY_IMAGE: ${{ matrix.image }}
@@ -215,7 +253,7 @@ jobs:
         run: npx --no-install nx run tools-scripts:registry-manifest
 
       - name: Verify latest manifest
-        if: github.ref == 'refs/heads/main'
+        if: steps.revision.outputs.current == 'true' && github.ref == 'refs/heads/main'
         env:
           REGISTRY_ENVIRONMENT: ci
           REGISTRY_IMAGE: ${{ matrix.image }}

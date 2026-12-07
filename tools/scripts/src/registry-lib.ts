@@ -110,6 +110,19 @@ export type PackageVisibilityResult =
   | PackageNeedsUiChangeResult
   | PackagePublicResult;
 
+export interface RevisionCurrencyInput {
+  readonly branch: string;
+  readonly gitSha: string;
+  readonly repository: string;
+}
+
+export interface RevisionCurrencyResult {
+  readonly branch: string;
+  readonly current: boolean;
+  readonly gitSha: string;
+  readonly tip: string;
+}
+
 interface GhcrPackageMetadata {
   readonly name: string;
   readonly owner: string;
@@ -351,6 +364,50 @@ export function inspectPackageVisibility(
     repository: image.repository,
     status: 'public',
     visibility: 'public',
+  };
+}
+
+export function inspectRevisionCurrency(
+  input: RevisionCurrencyInput,
+  runner: CommandRunner,
+): RevisionCurrencyResult {
+  const repository = input.repository.trim();
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u.test(repository)) {
+    throw new RegistryCommandError(
+      `Invalid GitHub repository "${input.repository}"; expected owner/repository.`,
+    );
+  }
+  const branch = normalizeBranchName(input.branch);
+  const gitSha = normalizeGitSha(input.gitSha);
+  const endpoint =
+    `repos/${repository}/git/ref/heads/` +
+    branch.split('/').map(encodeURIComponent).join('/');
+  const result = runGhApi(
+    runner,
+    endpoint,
+    `Unable to read the current tip of ${branch}`,
+  );
+  const parsed = parseJson(result.stdout, endpoint);
+  const object =
+    typeof parsed === 'object' && parsed !== null
+      ? (parsed as Record<string, unknown>).object
+      : undefined;
+  const sha =
+    typeof object === 'object' && object !== null
+      ? (object as Record<string, unknown>).sha
+      : undefined;
+  if (typeof sha !== 'string') {
+    throw new RegistryCommandError(
+      `GitHub ref endpoint ${endpoint} returned no object ID.`,
+    );
+  }
+  const tip = normalizeGitSha(sha);
+
+  return {
+    branch,
+    current: tip === gitSha,
+    gitSha,
+    tip,
   };
 }
 

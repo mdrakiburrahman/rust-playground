@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::ffi::OsString;
+use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
 use arrow_flight::encode::FlightDataEncoderBuilder;
@@ -12,7 +14,8 @@ use arrow_flight::{FlightData, FlightDescriptor};
 use arrowcol_catalog::SchemaVersion;
 use arrowcol_flight::{DdlCompletionMetadata, PutResultMetadata, decode_ddl_completion_metadata};
 use arrowcol_protocol::{
-    ClaimedSchemaFingerprint, ImplementationPool, IngestMetadata, ProtocolVersion, TableIdentity, fingerprint_schema,
+    ClaimedSchemaFingerprint, ImplementationPool, IngestMetadata, ProtocolVersion, SchemaFingerprint, TableIdentity,
+    fingerprint_schema,
 };
 use async_trait::async_trait;
 use futures::{TryStreamExt, stream};
@@ -33,7 +36,7 @@ use otel_arrow_dfe_otap::pdata::OtapPdata;
 use prost::Message as _;
 use serde::Deserialize;
 use tonic::metadata::MetadataValue;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::{Code, Request, Status};
 
 use crate::config::{config_error, parse_config};
@@ -51,7 +54,10 @@ const fn default_forward_timeout() -> Duration {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FlightExporterConfig {
-    /// Downstream `http://host:port` Arrow Flight endpoint.
+    /// Downstream `http://host:port` or `https://host[:port]` Arrow Flight endpoint.
+    ///
+    /// HTTPS negotiates HTTP/2 and verifies the certificate chain and host name against the operating system trust
+    /// store only; a process that sets `SSL_CERT_FILE` or `SSL_CERT_DIR` is rejected at startup.
     pub endpoint: String,
     /// Per-RPC deadline for DDL replay and batch forwarding.
     #[serde(default = "default_forward_timeout", with = "humantime_serde")]
@@ -74,12 +80,154 @@ pub enum ForwardRegistration {
 
 impl FlightExporterConfig {
     fn endpoint(&self) -> Result<Endpoint, String> {
+        self.build_endpoint(|| {
+            reject_trust_store_overrides(|name| std::env::var_os(name))?;
+            Ok(ClientTlsConfig::new().with_native_roots())
+        })
+    }
+
+    fn build_endpoint(&self, https: impl FnOnce() -> Result<ClientTlsConfig, String>) -> Result<Endpoint, String> {
         if self.timeout.is_zero() {
             return Err("arrow_flight exporter timeout must be positive".to_owned());
         }
-        Endpoint::from_shared(self.endpoint.clone())
-            .map(|endpoint| endpoint.connect_timeout(self.timeout).timeout(self.timeout))
-            .map_err(|error| format!("invalid arrow_flight exporter endpoint: {error}"))
+        let endpoint = Endpoint::from_shared(self.endpoint.clone())
+            .map_err(|error| format!("invalid arrow_flight exporter endpoint: {error}"))?
+            .connect_timeout(self.timeout)
+            .timeout(self.timeout);
+        match endpoint.uri().scheme_str() {
+            Some("http") => Ok(endpoint),
+            Some("https") => endpoint
+                .tls_config(https()?)
+                .map_err(|error| format!("invalid arrow_flight exporter TLS configuration: {error}")),
+            _ => Err("arrow_flight exporter endpoint must use http or https".to_owned()),
+        }
+    }
+}
+
+/// Process variables that make the native-roots loader replace the operating system trust store.
+const TRUST_STORE_OVERRIDES: [&str; 2] = ["SSL_CERT_FILE", "SSL_CERT_DIR"];
+
+/// Keeps the HTTPS contract of trusting the operating system store only: the loader honours these variables on every
+/// platform, so a process that sets one is rejected instead of silently trusting different roots.
+fn reject_trust_store_overrides(var: impl Fn(&str) -> Option<OsString>) -> Result<(), String> {
+    match TRUST_STORE_OVERRIDES.into_iter().find(|name| var(name).is_some()) {
+        Some(name) => Err(format!(
+            "arrow_flight exporter https endpoints trust the operating system certificate store only; unset {name}"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Minimum spacing between failure warnings while forwarding keeps failing.
+const FAILURE_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Where a failed forward originated. Only this classification and the gRPC status code are logged, never the
+/// failure text, which can carry downstream-controlled content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailureOrigin {
+    /// The client could not complete the exchange: DNS, connect, TLS, deadline or stream reset.
+    Transport,
+    /// A gRPC status without an underlying error. It may come from the downstream or from the local client stack, so
+    /// it is not attributed to either.
+    Rpc,
+    /// Decided locally, such as a missing local catalog or an inconsistent acknowledgement.
+    Local,
+}
+
+impl FailureOrigin {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Transport => "transport",
+            Self::Rpc => "rpc",
+            Self::Local => "local",
+        }
+    }
+}
+
+/// A forwarding failure with the safe detail needed to report it.
+#[derive(Debug)]
+struct ForwardFailure {
+    failure: ExportFailure,
+    origin: FailureOrigin,
+    code: Option<Code>,
+}
+
+impl From<ExportFailure> for ForwardFailure {
+    fn from(failure: ExportFailure) -> Self {
+        Self {
+            failure,
+            origin: FailureOrigin::Local,
+            code: None,
+        }
+    }
+}
+
+impl fmt::Display for ForwardFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.failure.fmt(f)
+    }
+}
+
+/// Reports a persistent forwarding outage at `warn` without flooding: the first failure of a streak immediately,
+/// then at most one summary per interval, and one notice when forwarding recovers.
+struct FailureWarnings {
+    endpoint: String,
+    interval: Duration,
+    consecutive: u64,
+    suppressed: u64,
+    last_warned: Option<Instant>,
+}
+
+impl FailureWarnings {
+    fn new(endpoint: &Endpoint) -> Self {
+        let uri = endpoint.uri();
+        let default_port = if uri.scheme_str() == Some("https") { 443 } else { 80 };
+        Self {
+            endpoint: format!(
+                "{}:{}",
+                uri.host().unwrap_or("unknown"),
+                uri.port_u16().unwrap_or(default_port)
+            ),
+            interval: FAILURE_WARN_INTERVAL,
+            consecutive: 0,
+            suppressed: 0,
+            last_warned: None,
+        }
+    }
+
+    fn failed(&mut self, failure: &ForwardFailure, now: Instant) {
+        self.consecutive = self.consecutive.saturating_add(1);
+        let due = self
+            .last_warned
+            .is_none_or(|last| now.saturating_duration_since(last) >= self.interval);
+        if !due {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return;
+        }
+        tracing::warn!(
+            endpoint = %self.endpoint,
+            class = failure.origin.label(),
+            grpc_code = %failure.code.map_or_else(|| "none".to_owned(), |code| format!("{code:?}")),
+            consecutive_failures = self.consecutive,
+            suppressed_failures = self.suppressed,
+            "arrow_flight forwarding failed; delivery was not confirmed"
+        );
+        self.suppressed = 0;
+        self.last_warned = Some(now);
+    }
+
+    fn succeeded(&mut self) {
+        if self.consecutive == 0 {
+            return;
+        }
+        tracing::warn!(
+            endpoint = %self.endpoint,
+            failed_batches = self.consecutive,
+            "arrow_flight forwarding recovered"
+        );
+        self.consecutive = 0;
+        self.suppressed = 0;
+        self.last_warned = None;
     }
 }
 
@@ -89,19 +237,46 @@ pub struct ArrowFlightExporter {
     timeout: Duration,
     registration: ForwardRegistration,
     downstream_versions: HashMap<(TableIdentity, SchemaVersion), SchemaVersion>,
+    warnings: FailureWarnings,
 }
 
 impl ArrowFlightExporter {
+    fn new(config: &FlightExporterConfig) -> Result<Self, String> {
+        Ok(Self::with_endpoint(config, config.endpoint()?))
+    }
+
+    fn with_endpoint(config: &FlightExporterConfig, endpoint: Endpoint) -> Self {
+        Self {
+            warnings: FailureWarnings::new(&endpoint),
+            endpoint,
+            timeout: config.timeout,
+            registration: config.registration,
+            downstream_versions: HashMap::new(),
+        }
+    }
+
+    /// Reports the outcome of one forwarded batch and hands the feedback layer the unchanged failure.
+    fn observe(&mut self, result: Result<(), ForwardFailure>, now: Instant) -> Result<(), ExportFailure> {
+        match result {
+            Ok(()) => {
+                self.warnings.succeeded();
+                Ok(())
+            }
+            Err(failure) => {
+                self.warnings.failed(&failure, now);
+                Err(failure.failure)
+            }
+        }
+    }
+
     async fn forward(
         &mut self,
         client: &mut FlightServiceClient<Channel>,
         pdata: &OtapPdata,
-    ) -> Result<(), ExportFailure> {
+    ) -> Result<(), ForwardFailure> {
         let (_, payload) = pdata.clone().into_parts();
         let Ok(records) = payload.into_pdata_arrow() else {
-            return Err(ExportFailure::Permanent(
-                "arrow_flight exporter requires Arrowcol pdata".to_owned(),
-            ));
+            return Err(ExportFailure::Permanent("arrow_flight exporter requires Arrowcol pdata".to_owned()).into());
         };
         for decoded in decode_record_set(*records).map_err(ExportFailure::Envelope)? {
             let key = (decoded.envelope.table.clone(), decoded.envelope.target_schema_version);
@@ -126,7 +301,7 @@ impl ArrowFlightExporter {
         &self,
         client: &mut FlightServiceClient<Channel>,
         envelope: &ArrowcolBatchEnvelope,
-    ) -> Result<SchemaVersion, ExportFailure> {
+    ) -> Result<SchemaVersion, ForwardFailure> {
         let table = &envelope.table;
         let history = crate::catalogs::history_through(table, envelope.target_schema_version)
             .await
@@ -142,22 +317,27 @@ impl ArrowFlightExporter {
             })?;
         let mut downstream = None;
         for version in &history {
-            let completion = self.register(client, version.canonical_ddl()).await?;
+            let completion = self
+                .register(client, table, version.canonical_ddl(), version.fingerprint())
+                .await?;
             if completion.schema_fingerprint() != version.fingerprint() {
                 return Err(ExportFailure::Permanent(
                     "downstream catalog schema diverged from the local catalog".to_owned(),
-                ));
+                )
+                .into());
             }
             downstream = Some(completion.schema_version());
         }
-        downstream.ok_or_else(|| ExportFailure::Permanent("local catalog history is empty".to_owned()))
+        Ok(downstream.ok_or_else(|| ExportFailure::Permanent("local catalog history is empty".to_owned()))?)
     }
 
     async fn register(
         &self,
         client: &mut FlightServiceClient<Channel>,
+        table: &TableIdentity,
         ddl: &str,
-    ) -> Result<DdlCompletionMetadata, ExportFailure> {
+        fingerprint: SchemaFingerprint,
+    ) -> Result<DdlCompletionMetadata, ForwardFailure> {
         let command = CommandStatementUpdate {
             query: ddl.to_owned(),
             transaction_id: None,
@@ -171,6 +351,7 @@ impl ArrowFlightExporter {
             flight_descriptor: Some(descriptor),
             ..FlightData::default()
         }]));
+        insert_ingest_metadata(&mut request, table, fingerprint)?;
         request.set_timeout(self.timeout);
         let response = client.do_put(request).await.map_err(status_failure)?;
         let completion = decode_ddl_completion_metadata(response.metadata())
@@ -186,7 +367,7 @@ impl ArrowFlightExporter {
         table: &TableIdentity,
         version: SchemaVersion,
         batch: RecordBatch,
-    ) -> Result<(), ExportFailure> {
+    ) -> Result<(), ForwardFailure> {
         let schema = batch.schema();
         let expected_rows = batch.num_rows() as u64;
         let expected_fingerprint = fingerprint_schema(schema.as_ref());
@@ -208,25 +389,15 @@ impl ArrowFlightExporter {
             .await
             .map_err(|error| ExportFailure::Permanent(error.to_string()))?;
         let mut request = Request::new(stream::iter(encoded));
-        let metadata = IngestMetadata::new(
-            ProtocolVersion::CURRENT,
-            ImplementationPool::Dataflow,
-            table.clone(),
-            ClaimedSchemaFingerprint::new(fingerprint_schema(schema.as_ref())),
-        );
-        for (key, value) in metadata.to_ascii_pairs() {
-            let value =
-                MetadataValue::try_from(value.as_str()).map_err(|error| ExportFailure::Permanent(error.to_string()))?;
-            request.metadata_mut().insert(key, value);
-        }
+        insert_ingest_metadata(&mut request, table, expected_fingerprint)?;
         request.set_timeout(self.timeout);
         let mut results = client.do_put(request).await.map_err(status_failure)?.into_inner();
         let mut admitted = false;
         while let Some(result) = results.message().await.map_err(status_failure)? {
             if admitted {
-                return Err(ExportFailure::Transient(
-                    "downstream sent a result after final admission".to_owned(),
-                ));
+                return Err(
+                    ExportFailure::Transient("downstream sent a result after final admission".to_owned()).into(),
+                );
             }
             match PutResultMetadata::from_put_result(&result)
                 .map_err(|error| ExportFailure::Transient(error.to_string()))?
@@ -255,27 +426,56 @@ impl ArrowFlightExporter {
                 _ => {
                     return Err(ExportFailure::Transient(
                         "downstream Flight acknowledgement contract was inconsistent".to_owned(),
-                    ));
+                    )
+                    .into());
                 }
             }
         }
         if admitted {
             Ok(())
         } else {
-            Err(ExportFailure::Transient(
-                "downstream Flight DoPut completed without an admission".to_owned(),
-            ))
+            Err(ExportFailure::Transient("downstream Flight DoPut completed without an admission".to_owned()).into())
         }
     }
 }
 
-fn status_failure(status: Status) -> ExportFailure {
-    let message = format!("downstream Flight {:?}: {}", status.code(), status.message());
-    match status.code() {
+fn insert_ingest_metadata<T>(
+    request: &mut Request<T>,
+    table: &TableIdentity,
+    fingerprint: SchemaFingerprint,
+) -> Result<(), ExportFailure> {
+    let metadata = IngestMetadata::new(
+        ProtocolVersion::CURRENT,
+        ImplementationPool::Dataflow,
+        table.clone(),
+        ClaimedSchemaFingerprint::new(fingerprint),
+    );
+    for (key, value) in metadata.to_ascii_pairs() {
+        let value =
+            MetadataValue::try_from(value.as_str()).map_err(|error| ExportFailure::Permanent(error.to_string()))?;
+        request.metadata_mut().insert(key, value);
+    }
+    Ok(())
+}
+
+fn status_failure(status: Status) -> ForwardFailure {
+    let code = status.code();
+    let origin = if std::error::Error::source(&status).is_some() {
+        FailureOrigin::Transport
+    } else {
+        FailureOrigin::Rpc
+    };
+    let message = format!("downstream Flight {:?}: {}", code, status.message());
+    let failure = match code {
         Code::InvalidArgument | Code::PermissionDenied | Code::Unauthenticated | Code::Unimplemented => {
             ExportFailure::Permanent(message)
         }
         _ => ExportFailure::Transient(message),
+    };
+    ForwardFailure {
+        failure,
+        origin,
+        code: Some(code),
     }
 }
 
@@ -291,6 +491,7 @@ impl exporter::Exporter<OtapPdata> for ArrowFlightExporter {
             match inbox.recv().await? {
                 Message::PData(pdata) => {
                     let result = self.forward(&mut client, &pdata).await;
+                    let result = self.observe(result, Instant::now());
                     complete_publication(&effect_handler, pdata, result).await?;
                 }
                 Message::Control(NodeControlMsg::Shutdown { .. }) => break,
@@ -314,12 +515,7 @@ fn create_exporter(
     _capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities,
 ) -> Result<ExporterWrapper<OtapPdata>, otel_arrow_dfe_config::error::Error> {
     let config: FlightExporterConfig = parse_config(&node_config.config)?;
-    let exporter = ArrowFlightExporter {
-        endpoint: config.endpoint().map_err(config_error)?,
-        timeout: config.timeout,
-        registration: config.registration,
-        downstream_versions: HashMap::new(),
-    };
+    let exporter = ArrowFlightExporter::new(&config).map_err(config_error)?;
     Ok(ExporterWrapper::local(exporter, node, node_config, exporter_config))
 }
 
@@ -348,10 +544,16 @@ mod tests {
         CatalogControlPlane, CatalogStore, DdlParser, FlightSqlDdlHandler, FlightSqlDdlRequest, MemoryCatalogStore,
     };
     use arrowcol_flight::{ArrowColFlightService, BatchAdmission};
-    use arrowcol_protocol::{CollectorInstanceId, FencingToken, LeaseId, PublicationId};
+    use arrowcol_protocol::{
+        CATALOG_METADATA_KEY, CLAIMED_SCHEMA_FINGERPRINT_METADATA_KEY, CollectorInstanceId, FencingToken,
+        IMPLEMENTATION_POOL_METADATA_KEY, LeaseId, PROTOCOL_VERSION_METADATA_KEY, PublicationId, RawGrpcMetadata,
+        SCHEMA_METADATA_KEY, TABLE_METADATA_KEY,
+    };
     use arrowcol_routing::{LeaseKey, MemoryRoutingStore, RoutingStore};
     use otel_arrow_dfe_pdata_codec::OtapPayload;
     use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::service::InterceptorLayer;
+    use tonic::transport::{Identity, ServerTlsConfig};
 
     use super::*;
     use crate::envelope::encode_record_batch;
@@ -368,7 +570,26 @@ mod tests {
         sender: Arc<CaptureSender>,
     }
 
+    /// Mirrors the router, which cannot route any `DoPut`, DDL included, without collector routing metadata.
+    fn require_routing_metadata(request: Request<()>) -> Result<Request<()>, Status> {
+        let value = |key: &str| request.metadata().get(key).and_then(|value| value.to_str().ok());
+        IngestMetadata::parse(RawGrpcMetadata {
+            protocol_version: value(PROTOCOL_VERSION_METADATA_KEY),
+            implementation_pool: value(IMPLEMENTATION_POOL_METADATA_KEY),
+            catalog: value(CATALOG_METADATA_KEY),
+            schema: value(SCHEMA_METADATA_KEY),
+            table: value(TABLE_METADATA_KEY),
+            claimed_schema_fingerprint: value(CLAIMED_SCHEMA_FINGERPRINT_METADATA_KEY),
+        })
+        .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        Ok(request)
+    }
+
     async fn downstream(allow_ddl: bool) -> Result<Downstream> {
+        serve_downstream(allow_ddl, None).await
+    }
+
+    async fn serve_downstream(allow_ddl: bool, tls: Option<Identity>) -> Result<Downstream> {
         let catalog = Arc::new(MemoryCatalogStore::new());
         let control = Arc::new(CatalogControlPlane::new(
             DdlParser::default(),
@@ -406,9 +627,18 @@ mod tests {
             service = service.with_ddl_handler(control as Arc<dyn FlightSqlDdlHandler>);
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let endpoint = format!("http://{}", listener.local_addr()?);
+        let port = listener.local_addr()?.port();
+        let mut server = tonic::transport::Server::builder();
+        let endpoint = match tls {
+            Some(identity) => {
+                server = server.tls_config(ServerTlsConfig::new().identity(identity))?;
+                format!("https://localhost:{port}")
+            }
+            None => format!("http://127.0.0.1:{port}"),
+        };
         drop(tokio::spawn(
-            tonic::transport::Server::builder()
+            server
+                .layer(InterceptorLayer::new(require_routing_metadata))
                 .add_service(service.into_tonic_service())
                 .serve_with_incoming(TcpListenerStream::new(listener)),
         ));
@@ -464,17 +694,157 @@ mod tests {
             timeout: Duration::from_secs(10),
             registration: ForwardRegistration::ReplayDdl,
         };
-        let endpoint = config.endpoint().map_err(anyhow::Error::msg)?;
-        let client = FlightServiceClient::new(endpoint.connect_lazy());
-        Ok((
-            ArrowFlightExporter {
-                endpoint,
-                timeout: config.timeout,
-                registration: config.registration,
-                downstream_versions: HashMap::new(),
-            },
-            client,
-        ))
+        let exporter = ArrowFlightExporter::new(&config).map_err(anyhow::Error::msg)?;
+        let client = FlightServiceClient::new(exporter.endpoint.connect_lazy());
+        Ok((exporter, client))
+    }
+
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log lock").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl LogCapture {
+        fn lines(&self) -> Vec<String> {
+            String::from_utf8_lossy(&self.0.lock().expect("log lock"))
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    fn capture_warnings() -> (LogCapture, tracing::subscriber::DefaultGuard) {
+        let logs = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// Scenario: the downstream never answers, then answers with a rejection whose free text must not leak.
+    /// Guarantees: the first failure warns at once, the outage then warns once per interval with the suppressed
+    /// count, only bounded fields are logged, and the failure reaches the feedback layer unchanged.
+    #[tokio::test]
+    async fn persistent_forward_failures_warn_once_per_interval_with_bounded_fields() -> Result<()> {
+        let (table, schema) =
+            upstream_table("CREATE TABLE chain.warn.events (id BIGINT NOT NULL, body STRING) USING DELTA").await?;
+        let unreachable = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            format!("http://127.0.0.1:{}", listener.local_addr()?.port())
+        };
+        let (mut exporter, mut client) = exporter(&unreachable)?;
+        let (logs, _guard) = capture_warnings();
+        let start = Instant::now();
+
+        let refused = exporter.forward(&mut client, &pdata(&table, &schema, vec![1])?).await;
+        let was_permanent = refused.as_ref().err().map(|failure| failure.failure.permanent());
+        let nack = exporter
+            .observe(refused, start)
+            .expect_err("a refused connection must be a failure");
+        assert_eq!(
+            Some(nack.permanent()),
+            was_permanent,
+            "the feedback layer must see the original failure"
+        );
+        let first = logs.lines();
+        assert_eq!(first.len(), 1, "{first:?}");
+        for expected in [
+            "WARN",
+            "arrow_flight forwarding failed",
+            "endpoint=127.0.0.1:",
+            "class=\"transport\"",
+            "consecutive_failures=1",
+            "suppressed_failures=0",
+        ] {
+            assert!(first[0].contains(expected), "missing {expected}: {}", first[0]);
+        }
+
+        let rejected = || status_failure(Status::permission_denied("secret=do-not-log"));
+        exporter
+            .observe(Err(rejected()), start + Duration::from_secs(1))
+            .expect_err("rejection");
+        assert_eq!(logs.lines().len(), 1, "a failure inside the interval must not warn");
+
+        let nack = exporter
+            .observe(Err(rejected()), start + FAILURE_WARN_INTERVAL)
+            .expect_err("rejection");
+        assert!(nack.permanent());
+        let lines = logs.lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for expected in [
+            "class=\"rpc\"",
+            "grpc_code=PermissionDenied",
+            "consecutive_failures=3",
+            "suppressed_failures=1",
+        ] {
+            assert!(lines[1].contains(expected), "missing {expected}: {}", lines[1]);
+        }
+        assert!(
+            lines.iter().all(|line| !line.contains("do-not-log")),
+            "downstream text must never be logged: {lines:?}"
+        );
+        Ok(())
+    }
+
+    /// Scenario: forwarding fails, then the downstream becomes reachable, then it fails again.
+    /// Guarantees: recovery is reported once with the failed count, and the next outage warns immediately.
+    #[tokio::test]
+    async fn recovered_forwarding_is_reported_once_and_rearms_the_warning() -> Result<()> {
+        let (table, schema) =
+            upstream_table("CREATE TABLE chain.recover.events (id BIGINT NOT NULL, body STRING) USING DELTA").await?;
+        let downstream = downstream(true).await?;
+        let (mut exporter, mut client) = exporter(&downstream.endpoint)?;
+        let (logs, _guard) = capture_warnings();
+        let now = Instant::now();
+
+        exporter
+            .observe(Err(status_failure(Status::unavailable("down"))), now)
+            .expect_err("failure");
+        exporter
+            .observe(
+                Err(status_failure(Status::unavailable("down"))),
+                now + Duration::from_secs(1),
+            )
+            .expect_err("failure");
+        let delivered = exporter.forward(&mut client, &pdata(&table, &schema, vec![1])?).await;
+        exporter.observe(delivered, now + Duration::from_secs(2))?;
+        let delivered = exporter.forward(&mut client, &pdata(&table, &schema, vec![2])?).await;
+        exporter.observe(delivered, now + Duration::from_secs(3))?;
+        assert_eq!(downstream.sender.sent.lock().expect("capture lock").len(), 2);
+        let lines = logs.lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains("arrow_flight forwarding recovered"), "{}", lines[1]);
+        assert!(lines[1].contains("failed_batches=2"), "{}", lines[1]);
+
+        exporter
+            .observe(
+                Err(status_failure(Status::unavailable("down"))),
+                now + Duration::from_secs(4),
+            )
+            .expect_err("failure");
+        let lines = logs.lines();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[2].contains("consecutive_failures=1"), "{}", lines[2]);
+        Ok(())
     }
 
     /// Scenario: a middle collector forwards batches of a table only its local catalog knows.
@@ -542,7 +912,7 @@ mod tests {
             .forward(&mut client, &pdata(&unknown, &schema, vec![1])?)
             .await
             .expect_err("unknown table must fail");
-        assert!(error.permanent());
+        assert!(error.failure.permanent());
         assert!(downstream.sender.sent.lock().expect("capture lock").is_empty());
         Ok(())
     }
@@ -606,5 +976,68 @@ mod tests {
             "must not create a missing contract"
         );
         Ok(())
+    }
+
+    /// Scenario: the downstream presents a self-signed, non-CA leaf for `localhost`, as the public ingress does.
+    /// Guarantees: HTTPS forwarding succeeds only when that leaf is a trust anchor; an unrelated one is rejected.
+    #[tokio::test]
+    async fn https_forwarding_verifies_the_downstream_certificate() -> Result<()> {
+        let _ = otel_arrow_dfe_otap::crypto::install_crypto_provider();
+        let leaf_key = rcgen::KeyPair::generate()?;
+        let mut leaf = rcgen::CertificateParams::new(vec!["localhost".to_owned()])?;
+        leaf.is_ca = rcgen::IsCa::ExplicitNoCa;
+        leaf.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_pem = leaf.self_signed(&leaf_key)?.pem();
+        let unrelated_key = rcgen::KeyPair::generate()?;
+        let unrelated_pem = rcgen::CertificateParams::new(vec!["localhost".to_owned()])?
+            .self_signed(&unrelated_key)?
+            .pem();
+        let (table, schema) =
+            upstream_table("CREATE TABLE chain.tls.events (id BIGINT NOT NULL, body STRING) USING DELTA").await?;
+
+        for (trusted_pem, expect_delivery) in [(&leaf_pem, true), (&unrelated_pem, false)] {
+            let downstream = serve_downstream(
+                true,
+                Some(Identity::from_pem(leaf_pem.clone(), leaf_key.serialize_pem())),
+            )
+            .await?;
+            let config = FlightExporterConfig {
+                endpoint: downstream.endpoint.clone(),
+                timeout: Duration::from_secs(10),
+                registration: ForwardRegistration::ReplayDdl,
+            };
+            let endpoint = config
+                .build_endpoint(|| {
+                    Ok(ClientTlsConfig::new().ca_certificate(tonic::transport::Certificate::from_pem(trusted_pem)))
+                })
+                .map_err(anyhow::Error::msg)?;
+            let mut exporter = ArrowFlightExporter::with_endpoint(&config, endpoint);
+            let mut client = FlightServiceClient::new(exporter.endpoint.connect_lazy());
+            let result = exporter
+                .forward(&mut client, &pdata(&table, &schema, vec![1, 2])?)
+                .await;
+            let delivered = downstream.sender.sent.lock().expect("capture lock").len();
+            if expect_delivery {
+                result.map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                assert_eq!(delivered, 1);
+            } else {
+                result.expect_err("an untrusted downstream certificate must be rejected");
+                assert_eq!(delivered, 0);
+            }
+        }
+        Ok(())
+    }
+
+    /// Scenario: the process environment redirects the native-roots loader to a different trust source.
+    /// Guarantees: HTTPS startup is refused for either variable without echoing its value.
+    #[test]
+    fn https_endpoint_rejects_trust_store_overrides() {
+        reject_trust_store_overrides(|_| None).expect("an unmodified environment is accepted");
+        for name in TRUST_STORE_OVERRIDES {
+            let error = reject_trust_store_overrides(|var| (var == name).then(|| OsString::from("/private/trust")))
+                .expect_err("an override must be rejected");
+            assert!(error.contains(name), "{error}");
+            assert!(!error.contains("/private/trust"), "{error}");
+        }
     }
 }

@@ -347,6 +347,7 @@ available only after its manifest and public visibility have been verified:
 | `ghcr.io/mdrakiburrahman/rust-playground/arrow-tenant-stream` | `branch-<sanitized-branch>`, `sha-<full-git-sha>`, and `latest` from `main` | Tenant history stream |
 | `ghcr.io/mdrakiburrahman/rust-playground/arrowcol-router-rust` | `branch-<sanitized-branch>`, `sha-<full-git-sha>`, and `latest` from `main` | Pingora Arrow Flight router |
 | `ghcr.io/mdrakiburrahman/rust-playground/kusto-explorer` | `branch-<sanitized-branch>`, `sha-<full-git-sha>`, and `latest` from `main` | Browser KQL workbench for Kusto clusters |
+| `ghcr.io/mdrakiburrahman/rust-playground/arrowcol-sqlserver` | `branch-<sanitized-branch>`, `sha-<full-git-sha>`, and `latest` from `main` | SQL Server routing wrapper with bootstrap and migration commands |
 | `ghcr.io/mdrakiburrahman/rust-playground/hello-world` | `branch-<sanitized-branch>`, `sha-<full-git-sha>`, and `latest` from `main` | Retained sample runtime image |
 
 Local image qualification uses `:dev` and does not publish:
@@ -359,6 +360,7 @@ npx --no-install nx run arrowcol-catalog-rust:image-smoke
 npx --no-install nx run delta-maintenance:image-smoke
 npx --no-install nx run arrow-tenant-stream:image-smoke
 npx --no-install nx run kusto-explorer:image-smoke
+npx --no-install nx run arrowcol-sqlserver:image-smoke
 ```
 
 No GHCR image is published merely by adding these targets, building locally,

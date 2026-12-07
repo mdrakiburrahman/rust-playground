@@ -10,6 +10,7 @@ import { parse } from 'yaml';
 
 import {
   createImagePublicationPlan,
+  INFRASTRUCTURE_RUNTIME_IMAGE_PROJECTS,
   PRODUCTION_RUNTIME_IMAGE_PROJECTS,
   PUBLISHED_RUNTIME_IMAGE_PROJECTS,
   RETAINED_RUNTIME_IMAGE_PROJECTS,
@@ -20,6 +21,9 @@ const workspace = fileURLToPath(new URL('../../../', import.meta.url));
 function projectPath(project: string): string {
   if (project === 'delta-maintenance' || project === 'arrow-tenant-stream') {
     return `crates/${project}/project.json`;
+  }
+  if (project === 'arrowcol-sqlserver') {
+    return 'projects/arrowcol-infra/docker/sqlserver/project.json';
   }
   return project === 'hello-world'
     ? 'bin/hello-world/project.json'
@@ -52,6 +56,7 @@ test('discovers production images and retains the sample publication', () => {
     'arrow-tenant-stream',
     'kusto-explorer',
   ]);
+  assert.deepEqual(INFRASTRUCTURE_RUNTIME_IMAGE_PROJECTS, ['arrowcol-sqlserver']);
   assert.deepEqual(RETAINED_RUNTIME_IMAGE_PROJECTS, ['hello-world']);
 
   const plan = createImagePublicationPlan(workspaceProjects());
@@ -77,7 +82,7 @@ test('every publication and the retained sample build bind to the Git revision',
     const dockerfile = readFileSync(join(workspace, projectPath(project).replace(/project\.json$/u, 'Dockerfile')), 'utf8');
     assert.match(dockerfile, /^ARG VCS_REF=local$/mu, project);
     assert.match(dockerfile, /org\.opencontainers\.image\.revision="\$\{VCS_REF\}"/u, project);
-    for (const target of project === 'hello-world' ? ['image', 'publish'] : ['publish']) {
+    for (const target of (PRODUCTION_RUNTIME_IMAGE_PROJECTS as readonly string[]).includes(project) ? ['publish'] : ['image', 'publish']) {
       assert.deepEqual(projects[project].targets?.[target]?.options?.buildArgs, ['VCS_REF={gitSha}'], `${project}:${target}`);
       const missing = workspaceProjects();
       delete missing[project].targets![target].options!.buildArgs;
@@ -87,6 +92,28 @@ test('every publication and the retained sample build bind to the Git revision',
       assert.throws(() => createImagePublicationPlan(stale), /OCI revision build argument/u, `${project}:${target}`);
     }
   }
+});
+
+test('selects only the requested image without bypassing publication guards', () => {
+  const projects = workspaceProjects();
+  assert.deepEqual(createImagePublicationPlan(projects, 'arrowcol-sqlserver'), [{
+    image: 'arrowcol-sqlserver',
+    manifest: 'target/images/arrowcol-sqlserver-publish.txt',
+    project: 'arrowcol-sqlserver',
+    reference: 'ghcr.io/mdrakiburrahman/rust-playground/arrowcol-sqlserver',
+  }]);
+  delete projects['arrowcol-sqlserver'].targets!.publish.options!.requireCleanWorktree;
+  assert.throws(
+    () => createImagePublicationPlan(projects, 'arrowcol-sqlserver'),
+    /clean-worktree guard/u,
+  );
+});
+
+test('unknown image selection fails instead of publishing the full matrix', () => {
+  assert.throws(
+    () => createImagePublicationPlan(workspaceProjects(), 'missing-image'),
+    /Unknown runtime image project: missing-image/u,
+  );
 });
 
 test('fails closed when a source-built publication is missing or unexpected', () => {
@@ -285,8 +312,14 @@ interface PublishWorkflow {
     group?: string;
   };
   jobs: Record<string, {
+    concurrency?: {
+      'cancel-in-progress'?: boolean | string;
+      group?: string;
+      queue?: string;
+    };
     if?: string;
     needs?: string;
+    outputs?: Record<string, string>;
     uses?: string;
     permissions?: Record<string, string>;
     strategy?: {
@@ -294,6 +327,7 @@ interface PublishWorkflow {
       matrix?: string;
     };
     steps?: Array<{
+      id?: string;
       if?: string;
       env?: Record<string, string>;
       name?: string;
@@ -306,7 +340,7 @@ interface PublishWorkflow {
       paths: string[];
     };
     workflow_dispatch?: {
-      inputs?: Record<string, { type: string; default: boolean }>;
+      inputs?: Record<string, { type: string; default: boolean | string }>;
     };
   };
   permissions?: Record<string, string>;
@@ -320,7 +354,10 @@ test('publish workflow discovers, smokes, publishes, and verifies the matrix wit
     ),
   ) as PublishWorkflow;
   assert.deepEqual(workflow.permissions, { contents: 'read' });
-  assert.equal(workflow.concurrency?.['cancel-in-progress'], '${{ !inputs.windows_only }}');
+  assert.equal(workflow.concurrency, undefined);
+  assert.equal(workflow.jobs.publish?.concurrency?.group, 'publish-image-${{ github.ref }}-${{ matrix.project }}');
+  assert.equal(workflow.jobs.publish?.concurrency?.['cancel-in-progress'], false);
+  assert.equal(workflow.jobs.publish?.concurrency?.queue, 'max');
   assert.equal(workflow.jobs.publish?.needs, 'plan');
   assert.equal(workflow.jobs.publish?.permissions?.contents, 'read');
   assert.equal(workflow.jobs.publish?.permissions?.packages, 'write');
@@ -353,6 +390,7 @@ test('publish workflow discovers, smokes, publishes, and verifies the matrix wit
     assert(paths.has(source), project);
   }
   assert(paths.has('bin/hello-world/**'));
+  assert(paths.has('projects/arrowcol-infra/**'));
   assert(paths.has('crates/**'));
   assert(paths.has('infra/docker/**'));
   assert(paths.has('submodules/otel-arrow'));
@@ -361,15 +399,51 @@ test('publish workflow discovers, smokes, publishes, and verifies the matrix wit
   assert(paths.has('tools/scripts/**'));
 });
 
+test('a superseded revision neither enters the publish group nor advances any tag', () => {
+  const workflow = parse(readFileSync(join(workspace, '.github/workflows/publish-images.yml'), 'utf8')) as PublishWorkflow;
+  const current = "steps.revision.outputs.current == 'true'";
+  const checkCommand = /registry\.ts current --github-output "\$GITHUB_OUTPUT"/u;
+
+  const planSteps = workflow.jobs.plan?.steps ?? [];
+  assert.equal(workflow.jobs.plan?.outputs?.current, '${{ steps.revision.outputs.current }}');
+  assert.match(planSteps.find(step => step.id === 'revision')?.run ?? '', checkCommand);
+  assert.equal(workflow.jobs.publish?.if, "needs.plan.outputs.current == 'true'");
+
+  const steps = workflow.jobs.publish?.steps ?? [];
+  const check = steps.findIndex(step => step.id === 'revision');
+  assert.match(steps[check]?.run ?? '', checkCommand);
+  const effects = steps
+    .map((step, index) => ({ index, step }))
+    .filter(({ step }) => /:publish(?::main)?"|registry-manifest|publication manifest mismatch/u.test(step.run ?? ''));
+  assert.equal(effects.length, 6);
+  for (const { index, step } of effects) {
+    const label = step.name ?? `step ${index}`;
+    assert(index > check, label);
+    assert(step.if?.includes(current), label);
+  }
+  assert.equal(steps.find(step => step.name === 'Skip publication of a superseded revision')?.if, "steps.revision.outputs.current != 'true'");
+});
+
 test('Windows-only dispatch bypasses the image matrix and invokes the reusable publisher', () => {
   const workflow = parse(readFileSync(join(workspace, '.github/workflows/publish-images.yml'), 'utf8')) as PublishWorkflow;
   const input = workflow.on.workflow_dispatch?.inputs?.windows_only;
   assert.equal(input?.type, 'boolean');
   assert.equal(input?.default, false);
-  assert.equal(workflow.jobs['arrowcol-windows']?.if, "github.event_name == 'workflow_dispatch' && inputs.windows_only");
+  assert.equal(workflow.jobs['arrowcol-windows']?.if, "github.event_name == 'workflow_dispatch' && inputs.windows_only && !inputs.image_project");
   assert.equal(workflow.jobs['arrowcol-windows']?.uses, './.github/workflows/publish-arrowcol-windows.yml');
   assert.deepEqual(workflow.jobs['arrowcol-windows']?.permissions, { contents: 'write' });
-  assert.equal(workflow.jobs.plan?.if, "github.event_name != 'workflow_dispatch' || inputs.windows_only == false");
+  assert.equal(workflow.jobs.plan?.if, "github.event_name != 'workflow_dispatch' || inputs.windows_only == false || inputs.image_project != ''");
+});
+
+test('single-image dispatch passes selection to the validated planner', () => {
+  const workflow = parse(readFileSync(join(workspace, '.github/workflows/publish-images.yml'), 'utf8')) as PublishWorkflow;
+  const input = workflow.on.workflow_dispatch?.inputs?.image_project;
+  assert.equal(input?.type, 'string');
+  assert.equal(input?.default, '');
+  const plan = workflow.jobs.plan?.steps?.find(step => step.name === 'Discover and validate the image matrix');
+  assert.equal(plan?.env?.IMAGE_PUBLISH_PROJECT, '${{ inputs.image_project }}');
+  assert.equal(plan?.env?.IMAGE_PUBLISH_WINDOWS_ONLY, '${{ inputs.windows_only }}');
+  assert.equal(plan?.run, 'npx --no-install nx run tools-scripts:image-publish-plan');
 });
 
 test('catalog image stays Rust-only with an unprivileged healthchecked runtime', () => {
@@ -405,7 +479,7 @@ test('runtime image publication is main-only and keeps the normal tag contract',
   assert.deepEqual(workflow.on.push.branches, ['main']);
   assert(!('pull_request' in workflow.on));
   assert(!('pull_request_target' in workflow.on));
-  assert.equal(workflow.jobs.publish?.if, undefined);
+  assert.equal(workflow.jobs.publish?.if, "needs.plan.outputs.current == 'true'");
   const steps = workflow.jobs.publish?.steps ?? [];
   const byName = (name: string) => {
     const step = steps.find(step => step.name === name);
@@ -413,10 +487,11 @@ test('runtime image publication is main-only and keeps the normal tag contract',
     return step;
   };
   assert(!steps.some(step => step.name === 'Publish immutable preview SHA only'));
-  assert.equal(byName('Publish branch and SHA tags').if, "github.ref != 'refs/heads/main'");
-  assert.equal(byName('Publish branch, SHA, and latest tags').if, "github.ref == 'refs/heads/main'");
-  assert.equal(byName('Verify latest manifest').if, "github.ref == 'refs/heads/main'");
-  assert.equal(byName('Verify branch manifest').if, undefined);
+  const current = "steps.revision.outputs.current == 'true'";
+  assert.equal(byName('Publish branch and SHA tags').if, `${current} && github.ref != 'refs/heads/main'`);
+  assert.equal(byName('Publish branch, SHA, and latest tags').if, `${current} && github.ref == 'refs/heads/main'`);
+  assert.equal(byName('Verify latest manifest').if, `${current} && github.ref == 'refs/heads/main'`);
+  assert.equal(byName('Verify branch manifest').if, current);
   const metadata = byName('Resolve branch and immutable tags');
   assert.equal(metadata.env?.REGISTRY_PREVIEW, undefined);
   assert.doesNotMatch(metadata.run ?? '', /REGISTRY_PREVIEW/u);

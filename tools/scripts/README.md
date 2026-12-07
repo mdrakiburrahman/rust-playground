@@ -89,13 +89,25 @@ Tag metadata contains a collision-resistant mutable
 structured `latest` metadata only for the default branch. Image targets and
 workflows consume the JSON CLI output.
 
-`image-publish-plan` reads the Nx graph, fails closed unless the five production
-runtime images and retained `hello-world` sample expose the complete image,
+`image-publish-plan` reads the Nx graph, fails closed unless the production
+runtime images, the `arrowcol-sqlserver` infrastructure image and retained
+`hello-world` sample expose the complete image,
 smoke, cached CI build, guarded publish, and manifest contract, then emits the
 GitHub Actions matrix through `GITHUB_OUTPUT`.
 
+An optional `IMAGE_PUBLISH_PROJECT` selects one validated image; unknown names
+fail rather than falling back to the full matrix. The corresponding
+`image_project` and `windows_only` workflow inputs are mutually exclusive;
+leaving both unset preserves the full image matrix.
+
 `registry-manifest` checks the exact remote reference with
 `docker manifest inspect` while suppressing the manifest body.
+
+`registry.ts current` reads the branch tip through the GitHub REST API
+(`GH_TOKEN`, `contents: read`) and reports `{ branch, gitSha, tip, current }`;
+`--github-output FILE` also appends `current=true|false`. The publish workflow
+runs it in the plan job and again before the first publish step. An unreadable
+or malformed tip fails the command, so publication fails closed.
 
 `registry-public` is deliberately read-only. GitHub's REST Packages API can
 inspect package visibility but does not provide a visibility mutation

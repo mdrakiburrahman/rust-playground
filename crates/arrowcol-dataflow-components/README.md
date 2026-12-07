@@ -234,7 +234,7 @@ runs three middles into one gateway.
 
 | Config | Meaning |
 | --- | --- |
-| `endpoint` | Downstream `http://host:port` Flight endpoint. |
+| `endpoint` | Downstream `http://host:port` or `https://host[:port]` Flight endpoint. HTTPS uses HTTP/2 and verifies the chain and host name against the operating system trust store only, loaded when the exporter starts; a process that sets `SSL_CERT_FILE` or `SSL_CERT_DIR` fails startup rather than trusting different roots. |
 | `timeout` | Per-RPC deadline for DDL replay and each DoPut (default 30s). |
 | `registration` | `replay_ddl` by default; `shared_catalog` forwards only already-registered contracts, with both collectors configured for the same authority. |
 
@@ -243,6 +243,7 @@ runs three middles into one gateway.
 | Schema | Default mode replays local catalogue history on first use and checks fingerprints. Shared mode preserves the admitted version without CREATE/ALTER, version remapping or fallback registration. |
 | Completion | ACKs only after exactly one final admission matches the sent version, fingerprint and row count; the downstream receiver decides whether admission is best-effort or durable. |
 | Failures | `InvalidArgument`, `PermissionDenied`, `Unauthenticated`, `Unimplemented` and schema divergence NACK permanently; other failures NACK transiently and invalidate the default mode's replay cache. Shared mode never falls back to DDL. |
+| Diagnostics | A failed forward logs `arrow_flight forwarding failed; delivery was not confirmed` at `warn`: immediately for the first failure, then at most once per 60s while failures continue. Fields are `endpoint` (`host:port`), `class` (`transport`, `rpc` or `local`), `grpc_code`, `consecutive_failures` and `suppressed_failures`; `rpc` is a gRPC status that is not attributed to the downstream or the local client stack. Downstream text, payloads and paths are never logged. The first success after a failure logs `arrow_flight forwarding recovered` with `endpoint` and `failed_batches`. |
 
 `routing: { type: standalone }` on the receiver and Delta exporter makes a
 collector claim its own table leases in memory, without a router or control

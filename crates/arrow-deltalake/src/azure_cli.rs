@@ -226,6 +226,9 @@ impl BoundedAzureCli {
             });
             return Ok(credential);
         }
+        if std::env::var_os("ARROWCOL_AZURE_MODE").is_some_and(|mode| mode == "deployment") {
+            return Err(failure("deployment mode requires workload identity, not Azure CLI"));
+        }
         let mut command = tokio::process::Command::new(&self.program);
         command
             .args(&self.leading_args)

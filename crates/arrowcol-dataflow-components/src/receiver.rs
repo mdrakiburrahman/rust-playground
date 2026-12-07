@@ -2406,6 +2406,54 @@ pub(crate) mod tests {
         );
     }
 
+    /// Scenario: Native Quiver is disabled, the stream already completed as `best_effort_admission`, and DFE later
+    /// NACKs the batch, as the exporter does for a lease-fence refusal.
+    /// Guarantees: The NACK is counted once as a downstream NACK and refused batch and releases the pending entry, and
+    /// nothing re-sends, rebinds or defers the batch, so a refused best-effort batch is not recovered by the receiver.
+    #[tokio::test]
+    async fn best_effort_nack_after_completion_is_counted_and_never_replayed() {
+        let metrics = durable_metrics(false);
+        let sender = capture_sender();
+        let (mut lifecycle, pending, _semaphore) =
+            durable_lifecycle(&metrics, Arc::clone(&sender) as Arc<dyn PdataSender>, None).await;
+        lifecycle.push_batch(batch()).await.expect("batch");
+        let completion = lifecycle
+            .complete(summary())
+            .now_or_never()
+            .expect("immediate completion")
+            .expect("best effort");
+        assert_eq!(completion, StreamCompletion::best_effort());
+        drop(lifecycle);
+        let ids = sent_ids(&sender);
+        assert_eq!(ids.len(), 1);
+
+        pending.resolve(ids[0], false);
+
+        assert!(pending.pending_ids().is_empty());
+        assert_eq!(sent_ids(&sender), ids, "the batch is not sent again");
+        assert_eq!(
+            metrics
+                .pressure()
+                .expect("pressure")
+                .rich
+                .buffered_batches
+                .current()
+                .get(),
+            0
+        );
+        let prometheus = metrics.prometheus();
+        for line in [
+            "arrowcol_downstream_nacks_total 1\n",
+            "arrowcol_downstream_acks_total 0\n",
+            "arrowcol_dataflow_durable_backlog_batches 0\n",
+            "arrowcol_dataflow_replayed_batches_total 0\n",
+            "arrowcol_dataflow_rebound_batches_total 0\n",
+            "arrowcol_dataflow_replay_deferred_total 0\n",
+        ] {
+            assert!(prometheus.contains(line), "{line}");
+        }
+    }
+
     /// Scenario: Durable-admission streams are aborted while one batch awaits durable-buffer feedback
     /// and another send is still backpressured.
     /// Guarantees: The cancelled send releases its pending entry immediately, the late ACK releases the

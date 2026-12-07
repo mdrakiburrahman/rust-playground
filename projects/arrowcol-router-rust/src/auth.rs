@@ -28,6 +28,7 @@ pub const INTERNAL_AUTH_EXPIRES_HEADER: &str = "x-arrowcol-internal-auth-expires
 /// Internal authentication context HMAC.
 pub const INTERNAL_AUTH_SIGNATURE_HEADER: &str = "x-arrowcol-internal-auth-signature";
 
+const INTERNAL_AUTH_HEADER_PREFIX: &str = "x-arrowcol-internal-auth-";
 const MAX_NONCE_BYTES: usize = 64;
 const MAX_REPLAY_NONCES: usize = 65_536;
 const MAX_SIGNATURE_BYTES: usize = 128;
@@ -44,6 +45,8 @@ pub struct ExternalRequest {
     pub method: Method,
     /// Request path.
     pub path: String,
+    /// Whether a trusted-edge HMAC assertion was verified for this request.
+    pub edge_assertion_verified: bool,
 }
 
 /// Authentication failure category.
@@ -111,7 +114,7 @@ pub struct AllowAllAuthenticator;
 
 #[async_trait]
 impl Authenticator for AllowAllAuthenticator {
-    async fn authenticate(&self, _request: &ExternalRequest, now: UnixMillis) -> Result<AuthContext, AuthFailure> {
+    async fn authenticate(&self, request: &ExternalRequest, now: UnixMillis) -> Result<AuthContext, AuthFailure> {
         let mut scopes = BTreeSet::new();
         for scope in ["arrowcol/ingest", "arrowcol/catalog"] {
             scopes.insert(PrincipalScope::new(scope).map_err(principal_failure)?);
@@ -122,7 +125,12 @@ impl Authenticator for AllowAllAuthenticator {
             scopes,
         )
         .map_err(principal_failure)?;
-        AuthContext::new(principal, AuthMethod::WorkloadIdentity, now, None).map_err(principal_failure)
+        let method = if request.edge_assertion_verified {
+            AuthMethod::WorkloadIdentity
+        } else {
+            AuthMethod::Unauthenticated
+        };
+        AuthContext::new(principal, method, now, None).map_err(principal_failure)
     }
 }
 
@@ -187,7 +195,7 @@ impl EdgeRequestSigner {
 
 /// Trusted-edge verifier with bounded replay memory.
 pub struct EdgeVerifier {
-    signer: EdgeRequestSigner,
+    signer: Option<EdgeRequestSigner>,
     max_age_ms: u64,
     max_replay_nonces: usize,
     seen_nonces: Mutex<ReplayCache>,
@@ -241,11 +249,30 @@ impl EdgeVerifier {
             ));
         }
         Ok(Self {
-            signer: EdgeRequestSigner::new(secret)?,
+            signer: Some(EdgeRequestSigner::new(secret)?),
             max_age_ms,
             max_replay_nonces,
             seen_nonces: Mutex::new(ReplayCache::default()),
         })
+    }
+
+    /// Creates a development verifier that accepts requests without an edge assertion.
+    ///
+    /// Any `x-arrowcol-internal-auth-*` header is still rejected.
+    #[must_use]
+    pub fn dev_only_unsigned() -> Self {
+        Self {
+            signer: None,
+            max_age_ms: 0,
+            max_replay_nonces: 0,
+            seen_nonces: Mutex::new(ReplayCache::default()),
+        }
+    }
+
+    /// Returns whether requests must carry a verified trusted-edge assertion.
+    #[must_use]
+    pub const fn verifies_edge_assertion(&self) -> bool {
+        self.signer.is_some()
     }
 
     /// Rejects direct traffic, forgery, stale assertions, and nonce replay.
@@ -255,6 +282,9 @@ impl EdgeVerifier {
     /// Returns a bounded authentication failure.
     pub fn verify(&self, method: &Method, path: &str, headers: &HeaderMap, now: UnixMillis) -> Result<(), AuthFailure> {
         reject_internal_identity_headers(headers)?;
+        let Some(signer) = &self.signer else {
+            return Ok(());
+        };
         let timestamp_text = header_text(headers, EDGE_TIMESTAMP_HEADER, AuthFailureKind::Missing)?;
         if timestamp_text.is_empty()
             || !timestamp_text.bytes().all(|byte| byte.is_ascii_digit())
@@ -298,7 +328,7 @@ impl EdgeVerifier {
             .decode(signature)
             .map_err(|_| AuthFailure::new(AuthFailureKind::Invalid, "edge signature is not base64url"))?;
         let canonical = canonical_edge_request(method, path, headers, timestamp, nonce)?;
-        let mut mac = HmacSha256::new_from_slice(&self.signer.secret)
+        let mut mac = HmacSha256::new_from_slice(&signer.secret)
             .map_err(|_| AuthFailure::new(AuthFailureKind::Internal, "could not initialize edge HMAC"))?;
         mac.update(canonical.as_bytes());
         mac.verify_slice(&decoded)
@@ -457,13 +487,9 @@ fn canonical_edge_request(
 }
 
 fn reject_internal_identity_headers(headers: &HeaderMap) -> Result<(), AuthFailure> {
-    if [
-        INTERNAL_AUTH_CONTEXT_HEADER,
-        INTERNAL_AUTH_EXPIRES_HEADER,
-        INTERNAL_AUTH_SIGNATURE_HEADER,
-    ]
-    .into_iter()
-    .any(|key| headers.contains_key(key))
+    if headers
+        .keys()
+        .any(|key| key.as_str().starts_with(INTERNAL_AUTH_HEADER_PREFIX))
     {
         return Err(AuthFailure::new(
             AuthFailureKind::ForgedInternalIdentity,

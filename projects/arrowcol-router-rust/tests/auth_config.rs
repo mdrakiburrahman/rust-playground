@@ -1,7 +1,8 @@
-use arrowcol_protocol::UnixMillis;
+use arrowcol_protocol::{AuthMethod, UnixMillis};
 use arrowcol_router_rust::{
-    AllowAllAuthenticator, AuthFailureKind, Authenticator, EDGE_SIGNATURE_HEADER, EdgeRequestSigner, EdgeVerifier,
-    ExternalRequest, INTERNAL_AUTH_CONTEXT_HEADER, InternalIdentitySigner, RouterConfig, insert_edge_signature_headers,
+    AllowAllAuthenticator, AuthFailureKind, Authenticator, EDGE_SIGNATURE_HEADER, EdgeRequestSigner,
+    EdgeVerificationMode, EdgeVerifier, ExternalRequest, INTERNAL_AUTH_CONTEXT_HEADER, InternalIdentitySigner,
+    RouterConfig, insert_edge_signature_headers,
 };
 use http::{HeaderMap, HeaderValue, Method};
 
@@ -129,11 +130,13 @@ async fn allow_all_identity_is_signed_with_a_bounded_expiry() {
             &ExternalRequest {
                 method: Method::GET,
                 path: "/arrow.flight.protocol.FlightService/DoPut".to_owned(),
+                edge_assertion_verified: true,
             },
             now(200_000),
         )
         .await
         .unwrap_or_else(|error| panic!("allow-all authentication failed: {error}"));
+    assert_eq!(context.method(), AuthMethod::WorkloadIdentity);
     let signer = InternalIdentitySigner::new(vec![9_u8; 32], 30_000)
         .unwrap_or_else(|error| panic!("create internal signer: {error}"));
     let signed = signer
@@ -203,6 +206,73 @@ fn replay_capacity_configuration_is_bounded_and_preserves_the_default() -> anyho
         assert!(RouterConfig::from_yaml(configured.as_bytes()).is_err());
     }
     Ok(())
+}
+
+#[test]
+fn edge_verification_defaults_to_hmac_and_unsigned_mode_is_explicit() -> anyhow::Result<()> {
+    let valid = std::str::from_utf8(include_bytes!("../config.yaml"))?;
+    let edge_secret = "  edge_secret_file: projects/arrowcol-router-rust/secrets/edge-hmac.txt\n";
+    let default_mode = valid.replace("  edge_verification: hmac_sha256\n", "");
+    assert_eq!(
+        RouterConfig::from_yaml(default_mode.as_bytes())?.auth.edge_verification,
+        EdgeVerificationMode::HmacSha256
+    );
+    assert!(RouterConfig::from_yaml(default_mode.replace(edge_secret, "").as_bytes()).is_err());
+
+    let unsigned = valid.replace("edge_verification: hmac_sha256", "edge_verification: dev_only_unsigned");
+    let unsigned_config = RouterConfig::from_yaml(unsigned.replace(edge_secret, "").as_bytes())?;
+    assert_eq!(
+        unsigned_config.auth.edge_verification,
+        EdgeVerificationMode::DevOnlyUnsigned
+    );
+    assert_eq!(unsigned_config.auth.edge_secret_file, None);
+    assert!(
+        RouterConfig::from_yaml(unsigned.as_bytes()).is_err(),
+        "an ignored edge secret must be rejected"
+    );
+    let unknown = valid.replace("edge_verification: hmac_sha256", "edge_verification: none");
+    assert!(RouterConfig::from_yaml(unknown.as_bytes()).is_err());
+    Ok(())
+}
+
+#[test]
+fn unsigned_edge_verifier_admits_unsigned_requests_but_rejects_forged_internal_identity() {
+    let verifier = EdgeVerifier::dev_only_unsigned();
+    assert!(!verifier.verifies_edge_assertion());
+    let path = "/arrow.flight.protocol.FlightService/DoPut";
+    for _ in 0..2 {
+        verifier
+            .verify(&Method::POST, path, &request_headers(), now(100_000))
+            .unwrap_or_else(|error| panic!("unsigned request must pass: {error}"));
+    }
+    for forged_header in [
+        INTERNAL_AUTH_CONTEXT_HEADER,
+        "x-arrowcol-internal-auth-method",
+        "x-arrowcol-internal-auth-future",
+    ] {
+        let mut forged = request_headers();
+        forged.insert(forged_header, HeaderValue::from_static("forged"));
+        let Err(forgery) = verifier.verify(&Method::POST, path, &forged, now(100_001)) else {
+            panic!("external internal-identity injection must fail for {forged_header}");
+        };
+        assert_eq!(forgery.kind(), AuthFailureKind::ForgedInternalIdentity);
+    }
+}
+
+#[tokio::test]
+async fn unsigned_edge_requests_are_not_reported_as_validated_workload_identity() {
+    let context = AllowAllAuthenticator
+        .authenticate(
+            &ExternalRequest {
+                method: Method::POST,
+                path: "/arrow.flight.protocol.FlightService/DoPut".to_owned(),
+                edge_assertion_verified: false,
+            },
+            now(100_000),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("allow-all authentication failed: {error}"));
+    assert_eq!(context.method(), AuthMethod::Unauthenticated);
 }
 
 #[test]

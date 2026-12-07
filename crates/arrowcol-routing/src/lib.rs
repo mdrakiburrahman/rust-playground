@@ -2,8 +2,9 @@
 //!
 //! The request path reads an immutable cached view. SQL is consulted only when
 //! a lease is absent or expired, while the background control loop refreshes
-//! registrations, snapshots, and leases, performs fenced drain transfers, and
-//! hands crashed holders' leases to their same-instance-key restart.
+//! registrations, snapshots, and leases, extends healthy holders' leases before
+//! they expire, performs fenced drain transfers, and hands crashed holders'
+//! leases to their same-instance-key restart.
 
 #![forbid(unsafe_code)]
 
@@ -25,4 +26,4 @@ pub use model::{
 };
 pub use selection::{collector_is_eligible, collector_is_overloaded, rank_collectors};
 pub use sql_server::{SqlOperationObserver, SqlServerRoutingConfig, SqlServerRoutingStore, run_table_pin_set_digest};
-pub use store::{LeaseCas, LeaseClaim, LeaseSuccession, LeaseTransfer, RoutingStore};
+pub use store::{LeaseCas, LeaseClaim, LeaseRenewal, LeaseSuccession, LeaseTransfer, RoutingStore};

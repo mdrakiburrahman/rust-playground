@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { appendFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -8,6 +9,7 @@ import { Command } from 'commander';
 import {
   createRegistryTagMetadata,
   inspectPackageVisibility,
+  inspectRevisionCurrency,
   loginToRegistry,
   RegistryCommandError,
   resolveExecutionEnvironment,
@@ -49,6 +51,11 @@ interface TagOptions extends EnvironmentOptions {
 
 interface ManifestOptions extends ImageOptions {
   readonly tag?: string;
+}
+
+interface CurrentOptions extends TagOptions {
+  readonly githubOutput?: string;
+  readonly githubRepository?: string;
 }
 
 export class RegistryNeedsUiChangeError extends Error {
@@ -121,6 +128,54 @@ export function createRegistryProgram(
           dependencies.runner,
         ),
       });
+      writeJson(dependencies.stdout, result);
+    });
+
+  program
+    .command('current')
+    .description(
+      'Report whether a Git SHA is still the tip of its branch; superseded revisions must not publish.',
+    )
+    .option('--branch <branch>', 'Source branch name.')
+    .option('--sha <sha>', 'Full Git commit object ID.')
+    .option(
+      '--github-repository <owner/repository>',
+      'GitHub repository that owns the branch.',
+    )
+    .option(
+      '--github-output <file>',
+      'Append current=true|false to this GitHub Actions output file.',
+    )
+    .option('--environment <environment>', 'Execution environment: ci or local.')
+    .action((options: CurrentOptions) => {
+      const environment = resolveEnvironment(options, dependencies.env);
+      const result = inspectRevisionCurrency(
+        {
+          branch: resolveBranch(
+            options.branch,
+            environment,
+            dependencies.env,
+            dependencies.runner,
+          ),
+          gitSha: resolveGitSha(
+            options.sha,
+            environment,
+            dependencies.env,
+            dependencies.runner,
+          ),
+          repository: requiredValue(
+            firstValue(
+              options.githubRepository,
+              dependencies.env.GITHUB_REPOSITORY,
+            ),
+            '--github-repository or GITHUB_REPOSITORY',
+          ),
+        },
+        dependencies.runner,
+      );
+      if (options.githubOutput !== undefined) {
+        appendFileSync(options.githubOutput, `current=${result.current}\n`);
+      }
       writeJson(dependencies.stdout, result);
     });
 

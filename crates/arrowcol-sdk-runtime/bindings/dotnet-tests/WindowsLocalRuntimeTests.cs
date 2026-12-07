@@ -31,7 +31,7 @@ public sealed class WindowsLocalRuntimeTests
                   forward:
                     type: exporter:arrow_flight
                     config:
-                      endpoint: 'http://127.0.0.1:0'
+                      endpoint: 'https://mdrrahman-arrowcollector.australiaeast.arcdatadogfood.com:443'
         """;
 
     private static Dictionary<string, string?> Launched(string? deltaRoot)
