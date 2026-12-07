@@ -1171,19 +1171,67 @@ impl PublicationBacklog {
             }
             return Ok(());
         }
-        if let Some(pending_admissions) = self.settled_tokens.get(&token.0).copied() {
+        if let Some(settled) = self.settle_closed_admission(token) {
+            return settled;
+        }
+        Err(self.fail("unknown_commit"))
+    }
+
+    /// Closes one admission that was refused without a durable commit. The cohort leaves the backlog
+    /// with its last open admission and settles no bytes; the sender's replay starts a fresh cohort.
+    fn release(&mut self, token: PublicationBacklogToken) -> Result<(), String> {
+        if let Some(reason) = self.unknown_reason {
+            return Err(self.fail(reason));
+        }
+        if let Some(id) = self.active_tokens.get(&token.0).cloned() {
+            let Some(entry) = self.entries.get(&id).cloned() else {
+                return Err(self.fail("tracker_inconsistent"));
+            };
+            let Some(pending_admissions) = entry.pending_admissions.checked_sub(1) else {
+                return Err(self.fail("tracker_inconsistent"));
+            };
             let Some(outstanding_admissions) = self.outstanding_admissions.checked_sub(1) else {
                 return Err(self.fail("tracker_inconsistent"));
             };
-            if pending_admissions <= 1 {
-                self.settled_tokens.remove(&token.0);
-            } else {
-                self.settled_tokens.insert(token.0, pending_admissions - 1);
+            if pending_admissions > 0 {
+                if let Some(entry) = self.entries.get_mut(&id) {
+                    entry.pending_admissions = pending_admissions;
+                }
+                self.outstanding_admissions = outstanding_admissions;
+                return Ok(());
             }
+            let Some(rows) = self.rows.checked_sub(entry.rows) else {
+                return Err(self.fail("tracker_inconsistent"));
+            };
+            let Some(logical_bytes) = self.logical_bytes.checked_sub(entry.logical_bytes) else {
+                return Err(self.fail("tracker_inconsistent"));
+            };
+            self.entries.remove(&id);
+            self.active_tokens.remove(&token.0);
+            self.rows = rows;
+            self.logical_bytes = logical_bytes;
             self.outstanding_admissions = outstanding_admissions;
             return Ok(());
         }
+        if let Some(settled) = self.settle_closed_admission(token) {
+            return settled;
+        }
         Err(self.fail("unknown_commit"))
+    }
+
+    /// Closes an admission whose cohort already committed through a sibling admission.
+    fn settle_closed_admission(&mut self, token: PublicationBacklogToken) -> Option<Result<(), String>> {
+        let pending_admissions = self.settled_tokens.get(&token.0).copied()?;
+        let Some(outstanding_admissions) = self.outstanding_admissions.checked_sub(1) else {
+            return Some(Err(self.fail("tracker_inconsistent")));
+        };
+        if pending_admissions <= 1 {
+            self.settled_tokens.remove(&token.0);
+        } else {
+            self.settled_tokens.insert(token.0, pending_admissions - 1);
+        }
+        self.outstanding_admissions = outstanding_admissions;
+        Some(Ok(()))
     }
 
     fn snapshot(&mut self, now: Instant) -> PublicationBacklogSnapshot {
@@ -1623,6 +1671,21 @@ impl RuntimeMetrics {
     /// Returns an error when the token is unknown or backlog accounting is unavailable.
     pub fn publication_backlog_commit(&self, token: PublicationBacklogToken) -> Result<(), String> {
         self.publication_backlog().commit(token)
+    }
+
+    /// Closes one queue admission that was refused without a durable commit.
+    ///
+    /// The sender retries a refused batch, so the cohort leaves the backlog with its last open
+    /// admission and settles no bytes; the replay is a new admission. Use this only when the
+    /// refusal is reported to the sender. An uncertain outcome must call
+    /// `publication_backlog_mark_unknown` instead. Unknown tokens or previous accounting loss
+    /// return an error and leave the cohort unknown.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the token is unknown or backlog accounting is unavailable.
+    pub fn publication_backlog_release(&self, token: PublicationBacklogToken) -> Result<(), String> {
+        self.publication_backlog().release(token)
     }
 
     /// Marks uncertain or lost publication outcomes unavailable until restart.
@@ -3112,6 +3175,79 @@ mod tests {
             (Some(0), Some(0), Some(0))
         );
         assert_eq!(snapshot.oldest_age, Some(Duration::ZERO));
+    }
+
+    /// Scenario: Every admission of a publication is refused before any commit and the sender replays it.
+    /// Guarantees: The cohort leaves the backlog with its last released admission, frees its capacity, and a
+    /// replay starts a fresh cohort whose stale token cannot settle it.
+    #[test]
+    fn publication_backlog_release_forgets_a_refused_cohort_after_its_last_admission() {
+        let metrics = RuntimeMetrics::new(CollectorInstanceId::new());
+        metrics.configure_publication_backlog(2).expect("bound");
+        let id = PublicationId::new();
+        let now = Instant::now();
+        let refused = metrics
+            .publication_backlog_start(id, 3, 128, now - Duration::from_secs(5))
+            .expect("admitted");
+        let sibling = metrics.publication_backlog_start(id, 3, 128, now).expect("sibling");
+        assert_eq!(refused, sibling);
+        metrics.publication_backlog_release(sibling).expect("sibling refused");
+        let snapshot = metrics.publication_backlog().snapshot(now);
+        assert_eq!(
+            (snapshot.publications, snapshot.rows, snapshot.logical_bytes),
+            (Some(1), Some(3), Some(128))
+        );
+        assert_eq!(snapshot.oldest_age, Some(Duration::from_secs(5)));
+        metrics
+            .publication_backlog_release(refused)
+            .expect("last admission refused");
+        let snapshot = metrics.publication_backlog().snapshot(now);
+        assert!(snapshot.available);
+        assert_eq!(
+            (snapshot.publications, snapshot.rows, snapshot.logical_bytes),
+            (Some(0), Some(0), Some(0))
+        );
+        assert_eq!(snapshot.settled_bytes, Some(0));
+        assert_eq!(metrics.publication_backlog().outstanding_admissions, 0);
+
+        let replay = metrics.publication_backlog_start(id, 3, 128, now).expect("replay");
+        assert_ne!(refused, replay);
+        assert_eq!(
+            metrics.publication_backlog().snapshot(now).oldest_age,
+            Some(Duration::ZERO)
+        );
+        metrics.publication_backlog_commit(replay).expect("durable replay");
+        assert_eq!(metrics.publication_backlog_snapshot().settled_bytes, Some(128));
+
+        metrics
+            .publication_backlog_commit(refused)
+            .expect_err("a released admission cannot settle a later cohort");
+        assert_eq!(
+            metrics.publication_backlog_snapshot().unknown_reason,
+            Some("unknown_commit")
+        );
+    }
+
+    /// Scenario: One admission of a cohort commits while a sibling admission is refused.
+    /// Guarantees: The refused sibling closes without disturbing the committed cohort or its settled bytes.
+    #[test]
+    fn publication_backlog_release_closes_a_sibling_of_a_committed_cohort() {
+        let metrics = RuntimeMetrics::new(CollectorInstanceId::new());
+        metrics.configure_publication_backlog(2).expect("bound");
+        let id = PublicationId::new();
+        let now = Instant::now();
+        let committed = metrics.publication_backlog_start(id, 3, 128, now).expect("admitted");
+        let sibling = metrics.publication_backlog_start(id, 3, 128, now).expect("sibling");
+        metrics.publication_backlog_commit(committed).expect("durable");
+        metrics.publication_backlog_release(sibling).expect("sibling refused");
+        let snapshot = metrics.publication_backlog_snapshot();
+        assert!(snapshot.available);
+        assert_eq!(
+            (snapshot.publications, snapshot.rows, snapshot.settled_bytes),
+            (Some(0), Some(0), Some(128))
+        );
+        assert_eq!(metrics.publication_backlog().outstanding_admissions, 0);
+        assert!(metrics.publication_backlog().settled_tokens.is_empty());
     }
 
     #[test]

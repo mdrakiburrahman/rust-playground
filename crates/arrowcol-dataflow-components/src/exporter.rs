@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use arrow_deltalake::commit::{BatchedTable, CommitReceiptError};
+use arrow_deltalake::delta::PublicationFenceErrorKind;
 use arrow_deltalake::sizing::{AdaptiveFileSizeConfig, AdaptiveFileSizeEstimator, FlushTrigger};
 use async_trait::async_trait;
 use futures::future::{FutureExt, LocalBoxFuture};
@@ -497,6 +498,7 @@ impl DeltaBackend {
                 capacity,
                 publication_id,
                 backlog_token,
+                metrics: Arc::clone(&self.metrics),
                 reply: Some(reply),
                 #[cfg(test)]
                 submitted: self
@@ -790,6 +792,7 @@ struct BatchCompletion {
     capacity: Box<[CapacityReservation; 2]>,
     publication_id: arrowcol_protocol::PublicationId,
     backlog_token: Option<crate::metrics::PublicationBacklogToken>,
+    metrics: Arc<RuntimeMetrics>,
     reply: Option<oneshot::Sender<Result<(), ExportFailure>>>,
     #[cfg(test)]
     submitted: Option<oneshot::Sender<()>>,
@@ -798,6 +801,21 @@ struct BatchCompletion {
 }
 
 impl BatchCompletion {
+    /// Settles this batch's publication-backlog admission as durably committed.
+    fn commit_backlog(&mut self) {
+        let Some(token) = self.backlog_token.take() else {
+            return;
+        };
+        if let Err(error) = self.metrics.publication_backlog_commit(token) {
+            self.metrics.publication_backlog_mark_unknown();
+            tracing::error!(
+                publication_id = %self.publication_id,
+                error = %error,
+                "could not settle durable publication backlog entry"
+            );
+        }
+    }
+
     fn complete(mut self, result: &Result<(), ExportFailure>) {
         let reply = self.reply.take();
         let result = match result {
@@ -817,6 +835,11 @@ impl BatchCompletion {
 
 impl Drop for BatchCompletion {
     fn drop(&mut self) {
+        // An admission not committed by now was refused or abandoned and the sender retries it. A failed
+        // release has already marked accounting unknown, which later admissions report once per interval.
+        if let Some(token) = self.backlog_token.take() {
+            let _ = self.metrics.publication_backlog_release(token);
+        }
         if let Some(reply) = self.reply.take() {
             let _ = reply.send(Err(ExportFailure::Transient(
                 "Delta file worker stopped before publication completed".to_owned(),
@@ -1307,7 +1330,6 @@ impl GroupPublisher<'_> {
             return;
         }
         let Some(table) = self.table.clone() else {
-            self.metrics.publication_backlog_mark_unknown();
             for entry in group.drain(..) {
                 entry.into_completion().complete(&Err(retired_owner_failure()));
             }
@@ -1365,6 +1387,7 @@ impl GroupPublisher<'_> {
                 self.stage_metrics.record(PipelineStage::Build, build_started.elapsed());
                 let mut pending_groups = VecDeque::from([inputs]);
                 let mut version = 0;
+                let mut any_committed = false;
                 while let Some(mut inputs) = pending_groups.pop_front() {
                     let prepared = match table
                         .stage_coalesced_publications_with_file_policy(
@@ -1423,9 +1446,21 @@ impl GroupPublisher<'_> {
                                 self.pending_commit_budget.final_handoff(bytes, group, &mut completions, &mut slot)
                             });
                             let _receipt_wait = self.metrics.exporter_occupancy.group(ExporterGroupState::ReceiptWait);
-                            receipt.wait().await.map_err(|error| {
+                            receipt.wait_typed().await.map_err(|error| {
                                 worker_failed = true;
-                                ExportFailure::Transient(format!("atomic group commit failed: {error:#}"))
+                                let stale = matches!(
+                                    &error,
+                                    CommitReceiptError::PublicationFenced(fence)
+                                        if fence.kind() == PublicationFenceErrorKind::StaleOwnership
+                                );
+                                let message = format!("atomic group commit failed: {:#}", anyhow::Error::new(error));
+                                // An earlier group of this publish may already be in the log, so only the
+                                // first group's fence proves nothing was committed.
+                                if stale && !any_committed {
+                                    ExportFailure::Fenced(message)
+                                } else {
+                                    ExportFailure::Transient(message)
+                                }
                             })
                         }
                         Err(error) => {
@@ -1436,6 +1471,7 @@ impl GroupPublisher<'_> {
                         }
                     };
                     let committed = commit_result?;
+                    any_committed = true;
                     if let Some(duration) = committed.commit_duration {
                         self.stage_metrics.record(PipelineStage::Commit, duration);
                     }
@@ -1525,6 +1561,7 @@ impl GroupPublisher<'_> {
             };
             let mut version = 0;
             let mut failed = None;
+            let mut any_committed = false;
             for receipt in receipts {
                 let wait = self.metrics.exporter_occupancy.group(ExporterGroupState::ReceiptWait);
                 let result = receipt.wait_typed().await;
@@ -1534,13 +1571,20 @@ impl GroupPublisher<'_> {
                     Err(error) => {
                         worker_failed = true;
                         let error = map_receipt_error(error);
-                        if charge.is_none() {
+                        if charge.is_none() && !matches!(error, ExportFailure::Fenced(_)) {
                             return Err(error);
                         }
-                        failed.get_or_insert(error);
+                        // A fence refusal is definite once every receipt has resolved; any other failure
+                        // leaves the outcome uncertain.
+                        if failed.as_ref().is_none_or(|first| {
+                            matches!(first, ExportFailure::Fenced(_)) && !matches!(error, ExportFailure::Fenced(_))
+                        }) {
+                            failed = Some(error);
+                        }
                         continue;
                     }
                 };
+                any_committed = true;
                 if let Some(duration) = committed.commit_duration {
                     self.stage_metrics.record(PipelineStage::Commit, duration);
                 }
@@ -1548,7 +1592,7 @@ impl GroupPublisher<'_> {
                 version = version.max(committed.version);
             }
             if let Some(error) = failed {
-                return Err(error);
+                return Err(if any_committed { error.uncertain() } else { error });
             }
             *estimator = updated_estimator;
             Ok::<_, ExportFailure>(version)
@@ -1556,19 +1600,16 @@ impl GroupPublisher<'_> {
         .await;
         match &result {
             Ok(_) => {
-                for entry in completions.iter().chain(group.iter().map(|batch| &batch.completion)) {
-                    if let Some(token) = entry.backlog_token
-                        && let Err(error) = self.metrics.publication_backlog_commit(token)
-                    {
-                        self.metrics.publication_backlog_mark_unknown();
-                        tracing::error!(
-                            publication_id = %entry.publication_id,
-                            error = %error,
-                            "could not settle durable publication backlog entry"
-                        );
-                    }
+                for entry in completions
+                    .iter_mut()
+                    .chain(group.iter_mut().map(|batch| &mut batch.completion))
+                {
+                    entry.commit_backlog();
                 }
             }
+            // The commit was refused before it reached the log; each batch releases its admission when
+            // it completes, and the sender replays it.
+            Err(ExportFailure::Fenced(_)) => {}
             Err(error) => {
                 self.metrics.publication_backlog_mark_unknown();
                 tracing::error!(
@@ -1691,6 +1732,9 @@ pub(crate) enum ExportFailure {
     Permanent(String),
     #[error("{0}")]
     Transient(String),
+    /// Every commit of the publish was refused before it reached the Delta log because lease ownership moved; the sender replays it.
+    #[error("{0}")]
+    Fenced(String),
     #[error("{0}")]
     Envelope(EnvelopeError),
 }
@@ -1700,6 +1744,14 @@ impl ExportFailure {
         matches!(self, Self::Permanent(_) | Self::Envelope(_))
     }
 
+    /// The refusal is definite only when nothing of the publish reached the log.
+    fn uncertain(self) -> Self {
+        match self {
+            Self::Fenced(message) => Self::Transient(message),
+            other => other,
+        }
+    }
+
     fn safe_message(&self) -> String {
         arrowcol_buffer::safe_error_message(&self.to_string())
     }
@@ -1707,6 +1759,9 @@ impl ExportFailure {
 
 fn map_receipt_error(error: CommitReceiptError) -> ExportFailure {
     match error {
+        CommitReceiptError::PublicationFenced(error) if error.kind() == PublicationFenceErrorKind::StaleOwnership => {
+            ExportFailure::Fenced(error.to_string())
+        }
         CommitReceiptError::PublicationFenced(error) => ExportFailure::Transient(error.to_string()),
         CommitReceiptError::CommitFailed { message } => ExportFailure::Transient(message),
         CommitReceiptError::WorkerStopped => ExportFailure::Transient("Delta commit worker stopped".to_owned()),
@@ -2468,6 +2523,13 @@ mod tests {
                 owner.capacity.acquire(rows, bytes).await.expect("table capacity"),
             ]);
             let (reply, receipt) = oneshot::channel();
+            let accepted = Instant::now();
+            let publication_id = envelope.publication_id.expect("id");
+            let backlog_token = exporter
+                .backend
+                .metrics
+                .publication_backlog_start(publication_id, rows, bytes, accepted.into_std())
+                .expect("backlog admission");
             let queued = QueuedBatch {
                 compact_feedback: false,
                 ingested_at_ms: envelope.ingested_at_ms.expect("stamp"),
@@ -2475,11 +2537,12 @@ mod tests {
                 target_schema_version: envelope.target_schema_version.get(),
                 rows,
                 bytes,
-                accepted: Instant::now(),
+                accepted,
                 completion: BatchCompletion {
                     capacity,
-                    publication_id: envelope.publication_id.expect("id"),
-                    backlog_token: None,
+                    publication_id,
+                    backlog_token: Some(backlog_token),
+                    metrics: Arc::clone(&exporter.backend.metrics),
                     reply: Some(reply),
                     submitted: None,
                     _pending_owner: owner.begin(LeaseEvidence::from_envelope(&envelope)).expect("admitted"),
@@ -2519,6 +2582,9 @@ mod tests {
             );
             assert!(!root.join("_delta_log/00000000000000000001.json").exists());
             assert_eq!(exporter.backend.capacity.batches.available_permits(), 4096);
+            let snapshot = exporter.backend.metrics.publication_backlog_snapshot();
+            assert!(snapshot.available, "{:?}", snapshot.unknown_reason);
+            assert_eq!((snapshot.publications, snapshot.rows), (Some(0), Some(0)));
             return;
         }
         first_result.expect("old schema committed before evolution");
@@ -3467,6 +3533,65 @@ mod tests {
         assert!(!error.permanent());
         assert!(error.to_string().contains("routing lease"));
         assert!(!delta_version_exists(directory.path(), 1));
+    }
+
+    /// Scenario: The routing lease is re-issued after a publication was admitted, so the commit fence refuses it
+    /// before any Delta version is written and the same publication is replayed under the new lease.
+    /// Guarantees: The refusal is a known uncommitted outcome in both publication modes, so publication
+    /// accounting stays available and forgets the refused publication; the replay is a fresh admission that
+    /// settles on durable commit.
+    #[tokio::test]
+    async fn stale_fence_refusal_keeps_publication_accounting_available() {
+        for coalesce_publications in [true, false] {
+            let directory = tempfile::tempdir().expect("directory");
+            let store = Arc::new(MemoryRoutingStore::default());
+            let holder = CollectorInstanceId::new();
+            let lease = lease(&store, holder).await;
+            let metrics = durable_metrics(holder, Some("test"));
+            let exporter = GenericDeltaExporter::with_batching(
+                directory.path().to_path_buf(),
+                Arc::clone(&store) as Arc<dyn RoutingStore>,
+                arrow_deltalake::commit::CommitOptions::default(),
+                FileBatchConfig {
+                    coalesce_publications,
+                    max_age: std::time::Duration::from_secs(60),
+                    ..Default::default()
+                },
+                Arc::clone(&metrics),
+            )
+            .expect("exporter");
+            let envelope = envelope_for(&lease);
+            let publication = exporter.stage(envelope_pdata(envelope.clone())).await.expect("stage");
+            assert_eq!(metrics.publication_backlog_snapshot().publications, Some(1));
+            let next = reissue_lease(&store, &lease, holder).await;
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                let _ = exporter.backend.flush_pending().await;
+                publication.wait().await
+            })
+            .await
+            .expect("bounded publication")
+            .expect_err("fenced");
+            assert!(!delta_version_exists(directory.path(), 1));
+            let snapshot = metrics.publication_backlog_snapshot();
+            assert!(snapshot.available, "{:?}", snapshot.unknown_reason);
+            assert_eq!((snapshot.publications, snapshot.rows), (Some(0), Some(0)));
+
+            let mut replay = envelope_for(&next);
+            replay.publication_id = envelope.publication_id;
+            replay.ingested_at_ms = envelope.ingested_at_ms;
+            let publication = exporter.stage(envelope_pdata(replay)).await.expect("replay");
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                let _ = exporter.backend.flush_pending().await;
+                publication.wait().await
+            })
+            .await
+            .expect("bounded replay")
+            .expect("replayed publication");
+            assert!(delta_version_exists(directory.path(), 1));
+            let snapshot = metrics.publication_backlog_snapshot();
+            assert!(snapshot.available, "{:?}", snapshot.unknown_reason);
+            assert_eq!((snapshot.publications, snapshot.rows), (Some(0), Some(0)));
+        }
     }
 
     /// Scenario: Shutdown begins with one file below the normal Delta batch threshold.
