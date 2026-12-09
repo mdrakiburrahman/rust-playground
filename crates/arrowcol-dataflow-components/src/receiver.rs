@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use arrow_array::RecordBatch;
 use arrowcol_catalog::FlightSqlDdlHandler;
 use arrowcol_flight::{
-    AllowAllAuthenticator, ArrowColFlightService, Authenticator, BatchAdmission, DrainController, DrainOutcome, PutResultEmitter,
-    RuntimeError, RuntimeResult, StreamAbortReason, StreamCompletion, StreamContext, StreamLifecycle, StreamSummary,
+    AllowAllAuthenticator, ArrowColFlightService, Authenticator, BatchAdmission, DrainController, DrainOutcome,
+    PutResultEmitter, RuntimeError, RuntimeResult, StreamAbortReason, StreamCompletion, StreamContext, StreamLifecycle,
+    StreamSummary,
 };
 use arrowcol_protocol::{
     AuthContext, AuthMethod, AuthenticatedPrincipal, CollectorInstanceId, ErrorCode, ImplementationPool,

@@ -67,9 +67,9 @@ nodes:
 | `sidecar.timeout` | Required, greater than zero and at most 30 seconds. |
 | `sidecar.authorization_header` | Required destination header for `Bearer <token>`. Client credentials always come from exactly one gRPC `authorization` metadata value. |
 | `sidecar.request_headers` | Optional trusted static headers. Set the original method to `POST` and URI to the actual Flight `DoPut` route, with a full public URI if the validator requires it. Never fabricate a client IP. |
-| `sidecar.invalid_token_statuses` | Explicit token-rejection status codes; default `[401]`. Only 400, 401 and 403 may be configured. All other non-200 responses are indeterminate failures. |
+| `sidecar.invalid_token_statuses` | Explicit token-rejection status codes; default `[401]`. Only 401 and 403 may be configured. All other non-200 responses, including 400, are indeterminate failures. |
 | `claims` | 1-64 local aliases mapped to exact request/response header names. Request headers carry `1`; response header values are strings, not JSON. Names are case-insensitive. |
-| `identity` | Subject and issuer aliases from validated claim headers; both must be present, nonempty and satisfy the protocol's identity limits. |
+| `identity` | Subject and issuer aliases from validated claim headers or derived policy fields; both must be present, nonempty and satisfy the protocol's identity limits. |
 | `policy` / `policy_file` | Exactly one inline policy or startup-loaded YAML file (at most 256 KiB). |
 
 The HTTP request is `POST` with no body. HTTP 200 alone establishes successful
@@ -173,3 +173,10 @@ allow:
 Declare every input alias in `claims`; derived fields do not request additional
 headers. To load this document separately, replace the inline `policy` with
 `policy_file: /etc/arrowcol/authorization.yaml`.
+
+## Outbound tokens
+
+See [Sender authentication](../arrowcol/SENDER_AUTH.md) for the existing Azure
+identity provider binding and the generic JWT-file sender. Receiver validation
+and sender credential acquisition are separate capabilities. Only enable bearer
+mode with a bound token provider and verified HTTPS transport.

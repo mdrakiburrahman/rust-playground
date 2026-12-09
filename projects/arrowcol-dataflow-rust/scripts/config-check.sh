@@ -11,7 +11,7 @@ rm -rf "$work"
 mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT
 
-for config in config.yaml config.smoke.yaml config.quiver.yaml config.smoke-quiver.yaml; do
+for config in config.yaml config.smoke.yaml config.quiver.yaml config.smoke-quiver.yaml config.auth-smoke.yaml; do
   "$binary" --validate-and-exit --config "$project/$config"
 done
 

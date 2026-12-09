@@ -15,8 +15,8 @@
 
 mod catalogs;
 mod config;
-mod envelope;
 mod entra_auth;
+mod envelope;
 mod exporter;
 mod flight_exporter;
 mod isolation;
@@ -27,12 +27,12 @@ mod shutdown;
 mod topology;
 
 pub use arrow_deltalake::delta::initialize_shared_io;
-pub use entra_auth::{ENTRA_AUTH_EXTENSION, ENTRA_AUTH_URN};
 pub use config::{
     AdaptiveFileConfig, BatchCapacity, CatalogConfig, CommitConfig, DeltaExporterConfig, FileBatchConfig,
     FlightReceiverConfig, RegistrationConfig, RoutingStoreConfig, RuntimeLimitsConfig, SqlServerConnectionConfig,
     configure_cloud_generation,
 };
+pub use entra_auth::{ENTRA_AUTH_EXTENSION, ENTRA_AUTH_URN};
 pub use envelope::{
     ARROWCOL_FLIGHT_REPRESENTATION_ID, ARROWCOL_FLIGHT_REPRESENTATION_VERSION, ArrowcolBatchEnvelope,
     DecodedArrowBatch, EnvelopeError, arrowcol_flight_representation, decode_record_set, encode_record_batch,
@@ -40,6 +40,7 @@ pub use envelope::{
 pub use exporter::{ARROW_DELTALAKE_EXPORTER, ARROW_DELTALAKE_EXPORTER_URN, GenericDeltaExporter};
 pub use flight_exporter::{
     ARROW_FLIGHT_EXPORTER, ARROW_FLIGHT_EXPORTER_URN, ArrowFlightExporter, FlightExporterConfig, ForwardRegistration,
+    SenderAuthConfig,
 };
 pub use isolation::isolation_stage_snapshot;
 pub use metrics::{

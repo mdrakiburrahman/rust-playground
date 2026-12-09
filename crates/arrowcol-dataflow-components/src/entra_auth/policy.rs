@@ -96,6 +96,7 @@ struct Pattern {
 pub(super) struct CompiledPolicy {
     policy: Policy,
     patterns: BTreeMap<String, Regex>,
+    fields: BTreeSet<String>,
 }
 
 impl Policy {
@@ -137,7 +138,11 @@ impl Policy {
             require_field(&fields, field)?;
         }
         self.allow.validate(&fields, &mut patterns, 0, &mut 0)?;
-        Ok(CompiledPolicy { policy: self, patterns })
+        Ok(CompiledPolicy {
+            policy: self,
+            patterns,
+            fields,
+        })
     }
 }
 
@@ -238,17 +243,20 @@ impl Rule {
             Self::Not(rule) => rule.evaluate(fields, patterns).map(|matched| !matched),
             // Absence is unknown, including under `not`, never an authorization grant.
             Self::Present(field) => field_value(fields, field).map(|_| true),
-            Self::Eq(rule) => field_value(fields, &rule.field)
-                .map(|value| equal(value, &rule.value, rule.case_insensitive)),
+            Self::Eq(rule) => {
+                field_value(fields, &rule.field).map(|value| equal(value, &rule.value, rule.case_insensitive))
+            }
             Self::EqField(rule) => Some(equal(
                 field_value(fields, &rule.left)?,
                 field_value(fields, &rule.right)?,
                 rule.case_insensitive,
             )),
-            Self::In(rule) => field_value(fields, &rule.field)
-                .map(|value| rule.values.iter().any(|candidate| equal(value, candidate, rule.case_insensitive))),
-            Self::Regex(rule) => field_value(fields, &rule.field)
-                .map(|value| patterns[&rule.pattern].is_match(value)),
+            Self::In(rule) => field_value(fields, &rule.field).map(|value| {
+                rule.values
+                    .iter()
+                    .any(|candidate| equal(value, candidate, rule.case_insensitive))
+            }),
+            Self::Regex(rule) => field_value(fields, &rule.field).map(|value| patterns[&rule.pattern].is_match(value)),
         }
     }
 }
@@ -262,7 +270,10 @@ fn validate_literal(value: &str) -> Result<(), String> {
 }
 
 fn field_value<'a>(fields: &'a Fields, field: &str) -> Option<&'a str> {
-    fields.get(field).map(String::as_str).filter(|value| !value.trim().is_empty())
+    fields
+        .get(field)
+        .map(String::as_str)
+        .filter(|value| !value.trim().is_empty())
 }
 
 fn equal(left: &str, right: &str, case_insensitive: bool) -> bool {
@@ -274,10 +285,15 @@ fn equal(left: &str, right: &str, case_insensitive: bool) -> bool {
 }
 
 impl CompiledPolicy {
+    pub(super) fn has_field(&self, field: &str) -> bool {
+        self.fields.contains(field)
+    }
+
     pub(super) fn evaluate(&self, fields: &mut Fields) -> bool {
         for derived in &self.policy.derived {
             let value = match &derived.value {
-                Expression::FirstNonempty(sources) => sources.iter()
+                Expression::FirstNonempty(sources) => sources
+                    .iter()
                     .find_map(|source| field_value(fields, source).map(str::to_owned)),
                 Expression::Lowercase(source) => field_value(fields, source).map(str::to_ascii_lowercase),
                 Expression::Capture(capture) => field_value(fields, &capture.field)
@@ -292,7 +308,10 @@ impl CompiledPolicy {
                 fields.insert(derived.name.clone(), value);
             }
         }
-        self.policy.required.iter().all(|field| field_value(fields, field).is_some())
+        self.policy
+            .required
+            .iter()
+            .all(|field| field_value(fields, field).is_some())
             && self.policy.allow.evaluate(fields, &self.patterns) == Some(true)
     }
 }
@@ -303,8 +322,12 @@ mod tests {
 
     fn compile(value: serde_json::Value) -> Result<CompiledPolicy, Box<dyn std::error::Error>> {
         let policy: Policy = serde_json::from_value(value)?;
-        Ok(policy.compile(["caller", "legacy", "preferred", "tenant", "issuer"]
-            .into_iter().map(str::to_owned).collect())?)
+        Ok(policy.compile(
+            ["caller", "legacy", "preferred", "tenant", "issuer"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        )?)
     }
 
     #[test]
@@ -332,9 +355,12 @@ mod tests {
         ]);
         assert!(policy.evaluate(&mut valid.clone()));
         for (field, value) in [
-            ("legacy", ""), ("legacy", "/a/TEAM/c/d/e/f/g/h/extra"),
-            ("preferred", "/a/other/c/d/e/f/g/h"), ("caller", "sender-c"),
-            ("issuer", "prefixhttps://id2.example/team"), ("issuer", "https://id2.example/other"),
+            ("legacy", ""),
+            ("legacy", "/a/TEAM/c/d/e/f/g/h/extra"),
+            ("preferred", "/a/other/c/d/e/f/g/h"),
+            ("caller", "sender-c"),
+            ("issuer", "prefixhttps://id2.example/team"),
+            ("issuer", "https://id2.example/other"),
         ] {
             let mut fields = valid.clone();
             fields.insert(field.to_owned(), value.to_owned());
@@ -345,7 +371,8 @@ mod tests {
 
     #[test]
     fn missing_values_do_not_become_matches_under_not() -> Result<(), Box<dyn std::error::Error>> {
-        let policy = compile(serde_json::json!({"version":1,"allow":{"not":{"eq":{"field":"caller","value":"denied"}}}}))?;
+        let policy =
+            compile(serde_json::json!({"version":1,"allow":{"not":{"eq":{"field":"caller","value":"denied"}}}}))?;
         assert!(!policy.evaluate(&mut BTreeMap::new()));
         assert!(!policy.evaluate(&mut BTreeMap::from([("caller".to_owned(), "".to_owned())])));
         assert!(policy.evaluate(&mut BTreeMap::from([("caller".to_owned(), "permitted".to_owned())])));

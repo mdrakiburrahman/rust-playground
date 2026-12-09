@@ -1,9 +1,14 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Result, anyhow};
-use arrow_flight::{FlightData, FlightDescriptor, sql::{CommandStatementUpdate, ProstMessageExt}};
+use arrow_flight::{
+    FlightData, FlightDescriptor,
+    sql::{CommandStatementUpdate, ProstMessageExt},
+};
 use arrowcol_catalog::MemoryCatalogStore;
-use arrowcol_flight::{ArrowColFlightService, BatchAdmission, PutResultEmitter, RuntimeLimits, StreamContext, StreamLifecycle};
+use arrowcol_flight::{
+    ArrowColFlightService, BatchAdmission, PutResultEmitter, RuntimeLimits, StreamContext, StreamLifecycle,
+};
 use arrowcol_protocol::ImplementationPool;
 use axum::{Router, body::Bytes, extract::State, http::StatusCode, routing::post};
 use futures::stream;
@@ -35,26 +40,44 @@ impl SidecarServer {
             headers.insert("validated-caller", HeaderValue::from_str(caller)?);
         }
         headers.insert("validated-issuer", HeaderValue::from_static("https://issuer.example"));
-        headers.insert("error-description", HeaderValue::from_static("private-upstream-diagnostic"));
+        headers.insert(
+            "error-description",
+            HeaderValue::from_static("private-upstream-diagnostic"),
+        );
         let calls = Arc::new(AtomicUsize::new(0));
         let router = Router::new().route("/validate", post(validate)).with_state(Reply {
-            status, headers, delay, calls: Arc::clone(&calls),
+            status,
+            headers,
+            delay,
+            calls: Arc::clone(&calls),
         });
-        let task = tokio::spawn(async move {
-            axum::serve(listener, router).await
-        });
-        Ok(Self { endpoint: format!("http://{address}/validate"), task, calls })
+        let task = tokio::spawn(async move { axum::serve(listener, router).await });
+        Ok(Self {
+            endpoint: format!("http://{address}/validate"),
+            task,
+            calls,
+        })
     }
 }
 
 impl Drop for SidecarServer {
-    fn drop(&mut self) { self.task.abort(); }
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
-async fn validate(State(reply): State<Reply>, headers: HeaderMap, body: Bytes) -> (StatusCode, HeaderMap, &'static str) {
+async fn validate(
+    State(reply): State<Reply>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, HeaderMap, &'static str) {
     reply.calls.fetch_add(1, Ordering::SeqCst);
     assert!(body.is_empty());
-    assert!(headers["authorization"].to_str().is_ok_and(|value| value.starts_with("Bearer ")));
+    assert!(
+        headers["authorization"]
+            .to_str()
+            .is_ok_and(|value| value.starts_with("Bearer "))
+    );
     assert_eq!(headers["original-method"], "POST");
     assert_eq!(headers["original-uri"], "/arrow.flight.protocol.FlightService/DoPut");
     assert_eq!(headers["request-caller"], "1");
@@ -115,20 +138,50 @@ async fn validated_headers_not_decoded_claims_determine_identity() -> Result<()>
 }
 
 #[tokio::test]
+async fn identity_can_use_a_validated_derived_field_and_policy_file() -> Result<()> {
+    let server = SidecarServer::start(StatusCode::OK, Some("sender-a"), Duration::ZERO).await?;
+    let mut value = config(&server.endpoint);
+    value["identity"]["subject"] = serde_json::json!("selected");
+    value["policy"]["derived"] = serde_json::json!([
+        {"name":"selected","value":{"first_nonempty":["caller","issuer"]}}
+    ]);
+    let mut file = tempfile::NamedTempFile::new()?;
+    std::io::Write::write_all(&mut file, serde_yaml::to_string(&value["policy"])?.as_bytes())?;
+    value
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("test configuration"))?
+        .remove("policy");
+    value["policy_file"] = serde_json::json!(file.path());
+    let context = authenticator(&value)?
+        .authenticate_metadata(&metadata(&valid_token())?)
+        .await?;
+    assert_eq!(context.principal().subject().as_str(), "sender-a");
+    value["identity"]["subject"] = serde_json::json!("undeclared");
+    assert!(parse_config(&value).is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn missing_duplicate_and_expired_credentials_are_unauthenticated() -> Result<()> {
     let server = SidecarServer::start(StatusCode::OK, Some("sender-a"), Duration::ZERO).await?;
     let auth = authenticator(&config(&server.endpoint))?;
     let mut duplicate = metadata(&valid_token())?;
     duplicate.append("authorization", "Bearer another".parse()?);
     for input in [MetadataMap::new(), duplicate] {
-        let error = auth.authenticate_metadata(&input).await
-            .err().ok_or_else(|| anyhow!("invalid credential admitted"))?;
+        let error = auth
+            .authenticate_metadata(&input)
+            .await
+            .err()
+            .ok_or_else(|| anyhow!("invalid credential admitted"))?;
         assert_eq!(error.grpc_code(), Code::Unauthenticated);
     }
     assert_eq!(server.calls.load(Ordering::SeqCst), 0);
     for token in [token(1), "not-a-jwt".to_owned()] {
-        let error = auth.authenticate_metadata(&metadata(&token)?).await
-            .err().ok_or_else(|| anyhow!("expired credential admitted"))?;
+        let error = auth
+            .authenticate_metadata(&metadata(&token)?)
+            .await
+            .err()
+            .ok_or_else(|| anyhow!("expired credential admitted"))?;
         assert_eq!(error.grpc_code(), Code::Unauthenticated);
     }
     assert_eq!(server.calls.load(Ordering::SeqCst), 2);
@@ -138,19 +191,52 @@ async fn missing_duplicate_and_expired_credentials_are_unauthenticated() -> Resu
 #[tokio::test]
 async fn wrong_missing_claims_and_dependency_failures_have_safe_distinct_statuses() -> Result<()> {
     for (status, caller, delay, expected) in [
+        (
+            StatusCode::BAD_REQUEST,
+            Some("sender-a"),
+            Duration::ZERO,
+            Code::Unavailable,
+        ),
         (StatusCode::OK, Some("sender-b"), Duration::ZERO, Code::PermissionDenied),
         (StatusCode::OK, None, Duration::ZERO, Code::PermissionDenied),
-        (StatusCode::UNAUTHORIZED, Some("sender-a"), Duration::ZERO, Code::Unauthenticated),
-        (StatusCode::FORBIDDEN, Some("sender-a"), Duration::ZERO, Code::Unauthenticated),
-        (StatusCode::INTERNAL_SERVER_ERROR, Some("sender-a"), Duration::ZERO, Code::Unavailable),
-        (StatusCode::NO_CONTENT, Some("sender-a"), Duration::ZERO, Code::Unavailable),
+        (
+            StatusCode::UNAUTHORIZED,
+            Some("sender-a"),
+            Duration::ZERO,
+            Code::Unauthenticated,
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            Some("sender-a"),
+            Duration::ZERO,
+            Code::Unauthenticated,
+        ),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Some("sender-a"),
+            Duration::ZERO,
+            Code::Unavailable,
+        ),
+        (
+            StatusCode::NO_CONTENT,
+            Some("sender-a"),
+            Duration::ZERO,
+            Code::Unavailable,
+        ),
         (StatusCode::FOUND, Some("sender-a"), Duration::ZERO, Code::Unavailable),
-        (StatusCode::OK, Some("sender-a"), Duration::from_secs(2), Code::Unavailable),
+        (
+            StatusCode::OK,
+            Some("sender-a"),
+            Duration::from_secs(2),
+            Code::Unavailable,
+        ),
     ] {
         let server = SidecarServer::start(status, caller, delay).await?;
         let error = authenticator(&config(&server.endpoint))?
-            .authenticate_metadata(&metadata(&valid_token())?).await
-            .err().ok_or_else(|| anyhow!("request unexpectedly admitted"))?;
+            .authenticate_metadata(&metadata(&valid_token())?)
+            .await
+            .err()
+            .ok_or_else(|| anyhow!("request unexpectedly admitted"))?;
         assert_eq!(error.grpc_code(), expected);
         assert!(!error.public_message().contains("private-upstream-diagnostic"));
         assert_eq!(server.calls.load(Ordering::SeqCst), 1);
@@ -159,8 +245,10 @@ async fn wrong_missing_claims_and_dependency_failures_have_safe_distinct_statuse
     let endpoint = format!("http://{}/validate", socket.local_addr()?);
     drop(socket);
     let error = authenticator(&config(&endpoint))?
-        .authenticate_metadata(&metadata(&valid_token())?).await
-        .err().ok_or_else(|| anyhow!("unavailable sidecar admitted request"))?;
+        .authenticate_metadata(&metadata(&valid_token())?)
+        .await
+        .err()
+        .ok_or_else(|| anyhow!("unavailable sidecar admitted request"))?;
     assert_eq!(error.grpc_code(), Code::Unavailable);
     Ok(())
 }
@@ -180,14 +268,20 @@ async fn both_ddl_and_ingest_are_rejected_before_body_polling_or_admission() -> 
     let server = SidecarServer::start(StatusCode::OK, Some("sender-b"), Duration::ZERO).await?;
     let calls = Arc::new(AtomicUsize::new(0));
     let service = ArrowColFlightService::new(
-        ImplementationPool::Dataflow, Arc::new(MemoryCatalogStore::new()),
+        ImplementationPool::Dataflow,
+        Arc::new(MemoryCatalogStore::new()),
         Arc::new(authenticator(&config(&server.endpoint))?),
-        Arc::new(RejectAdmission(Arc::clone(&calls))), RuntimeLimits::default(),
+        Arc::new(RejectAdmission(Arc::clone(&calls))),
+        RuntimeLimits::default(),
     )?;
     let ddl = FlightData {
         flight_descriptor: Some(FlightDescriptor::new_cmd(
-            CommandStatementUpdate { query: "CREATE SCHEMA demo".to_owned(), transaction_id: None }
-                .as_any().encode_to_vec(),
+            CommandStatementUpdate {
+                query: "CREATE SCHEMA demo".to_owned(),
+                transaction_id: None,
+            }
+            .as_any()
+            .encode_to_vec(),
         )),
         ..Default::default()
     };
@@ -199,7 +293,11 @@ async fn both_ddl_and_ingest_are_rejected_before_body_polling_or_admission() -> 
             Ok(message)
         }));
         *request.metadata_mut() = metadata(&valid_token())?;
-        let status = service.handle_do_put(request).await.err().ok_or_else(|| anyhow!("admitted body"))?;
+        let status = service
+            .handle_do_put(request)
+            .await
+            .err()
+            .ok_or_else(|| anyhow!("admitted body"))?;
         assert_eq!(status.code(), Code::PermissionDenied);
         assert_eq!(polled.load(Ordering::SeqCst), 0);
     }
@@ -212,7 +310,10 @@ fn invalid_mapping_and_unbounded_settings_are_startup_errors() {
     for (key, value) in [
         ("timeout", serde_json::json!("0s")),
         ("endpoint", serde_json::json!("http://validator.example/validate")),
-        ("endpoint", serde_json::json!("https://user:password@example.com/validate")),
+        (
+            "endpoint",
+            serde_json::json!("https://user:password@example.com/validate"),
+        ),
         ("invalid_token_statuses", serde_json::json!([500])),
         ("request_headers", serde_json::json!({"authorization":"do-not-reflect"})),
     ] {

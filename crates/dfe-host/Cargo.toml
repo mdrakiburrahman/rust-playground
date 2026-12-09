@@ -12,6 +12,7 @@ default = []
 otap = ["otel-arrow-dfe-core-nodes/otap"]
 otlp = ["otel-arrow-dfe-core-nodes/otlp"]
 durable-buffer = ["otel-arrow-dfe-core-nodes/durable-buffer"]
+azure-identity-auth = ["otel-arrow-dfe-contrib-extensions/azure-identity-auth"]
 parquet = ["otel-arrow-dfe-core-nodes/parquet"]
 crypto-ring = ["otel-arrow-dfe-otap/crypto-ring", "otel-arrow-dfe-contrib-extensions/crypto-ring"]
 # Marker only: reports mimalloc in system information for binaries that install it.
