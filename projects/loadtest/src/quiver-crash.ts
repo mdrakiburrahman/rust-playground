@@ -102,7 +102,7 @@ export async function runQuiverCrash(options: QuiverCrashOptions): Promise<Quive
     (current) => current.dataflow.persisted > 0, true);
   if (!persisting) throw new Error('Dataflow never persisted a batch to Quiver; cannot run the crash demo');
   const persistenceObservedAt = new Date().toISOString();
-  options.log(`Quiver crash demo armed: SIGKILL in ${options.crashAfterSeconds}s`);
+  options.log(`Quiver crash demo armed: SIGKILL after at least ${options.crashAfterSeconds}s with outstanding work`);
   const crashAt = Date.now() + options.crashAfterSeconds * 1_000;
   while (Date.now() < crashAt) {
     options.checkRunning();
@@ -111,8 +111,10 @@ export async function runQuiverCrash(options: QuiverCrashOptions): Promise<Quive
     }
     await delay(Math.min(interval, Math.max(0, crashAt - Date.now())));
   }
-  const beforeCrash = await sample();
-  if (!beforeCrash) throw new Error('Collector metrics were unavailable immediately before the Quiver crash');
+  options.log('Waiting for an outstanding Quiver batch before SIGKILL');
+  const beforeCrash = await waitUntil(options.startTimeoutMs ?? 600_000,
+    (current) => current.dataflow.backlog > 0, true);
+  if (!beforeCrash) throw new Error('Dataflow has no outstanding Quiver batch; refusing a crash with nothing to replay');
   options.log(
     `SIGKILL dataflow-1 with ${beforeCrash.dataflow.backlog} batches still on disk (not yet in Delta)`,
   );

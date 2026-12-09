@@ -53,6 +53,71 @@ test('crash demo fails when restarted Dataflow replays nothing', async () => {
     assert.equal(written.passed, false); assert.equal(written.recoveredAt, undefined);
   } finally { rmSync(results, { recursive: true, force: true }); }
 });
+test('crash demo waits for outstanding work after the delay instead of killing a drained collector', async () => {
+  const results = mkdtempSync(path.join(tmpdir(), 'quiver-crash-'));
+  try {
+    const state: FakeDataflow = { phase: 'running', events: [] };
+    const options = crashOptions(results, state, true);
+    let waiting = false, waitingSamples = 0;
+    const evidence = await runQuiverCrash({
+      ...options,
+      log: message => { if (message.startsWith('Waiting for an outstanding')) waiting = true; },
+      scrape: async endpoint => {
+        if (state.phase === 'restarted') return options.scrape(endpoint);
+        const backlog = waiting && ++waitingSamples >= 3 ? 4 : 0;
+        return exposition({
+          [quiverRecoveryMetrics.dataflow.persisted]: 30,
+          [quiverRecoveryMetrics.dataflow.released]: 30 - backlog,
+          [quiverRecoveryMetrics.dataflow.backlog]: backlog,
+        });
+      },
+      kill: async () => {
+        assert.ok(waitingSamples >= 3, 'must not kill while persisted work is already released');
+        await options.kill();
+      },
+    });
+    assert.equal(evidence.beforeCrash.dataflow.backlog, 4);
+    assert.equal(evidence.passed, true);
+  } finally { rmSync(results, { recursive: true, force: true }); }
+});
+test('crash demo refuses to kill when historical persistence never becomes outstanding work', async () => {
+  const results = mkdtempSync(path.join(tmpdir(), 'quiver-crash-'));
+  try {
+    const state: FakeDataflow = { phase: 'running', events: [] };
+    await assert.rejects(runQuiverCrash({
+      ...crashOptions(results, state, true),
+      crashAfterSeconds: 0, startTimeoutMs: 15,
+      scrape: async () => exposition({
+        [quiverRecoveryMetrics.dataflow.persisted]: 30,
+        [quiverRecoveryMetrics.dataflow.released]: 30,
+        [quiverRecoveryMetrics.dataflow.backlog]: 0,
+      }),
+    }), /refusing a crash with nothing to replay/u);
+    assert.equal(state.phase, 'running');
+    assert.ok(!state.events.includes('kill'));
+  } finally { rmSync(results, { recursive: true, force: true }); }
+});
+test('crash demo stops waiting for a backlog when live load ends', async () => {
+  const results = mkdtempSync(path.join(tmpdir(), 'quiver-crash-'));
+  try {
+    const state: FakeDataflow = { phase: 'running', events: [] };
+    const ended = new AbortController();
+    let samples = 0;
+    await assert.rejects(runQuiverCrash({
+      ...crashOptions(results, state, true, ended.signal),
+      crashAfterSeconds: 0,
+      scrape: async () => {
+        if (++samples === 2) ended.abort();
+        return exposition({
+          [quiverRecoveryMetrics.dataflow.persisted]: 30,
+          [quiverRecoveryMetrics.dataflow.backlog]: 0,
+        });
+      },
+    }), /ended before the Quiver crash/u);
+    assert.equal(state.phase, 'running');
+    assert.ok(!state.events.includes('kill'));
+  } finally { rmSync(results, { recursive: true, force: true }); }
+});
 test('crash demo refuses to crash after load generation has ended', async () => {
   const results = mkdtempSync(path.join(tmpdir(), 'quiver-crash-'));
   try {
