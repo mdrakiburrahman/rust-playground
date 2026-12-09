@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { loadEnvFile } from 'node:process';
 import { parseArgs } from 'node:util';
-import { generateDmvPackageInputs } from './nuget-dmv.js';
+import { generateDmvPackageInputs } from './nuget-telemetry.js';
 
 const root = process.cwd();
 const { positionals, values } = parseArgs({
