@@ -41,7 +41,7 @@ async function fixture() {
         FinishedAt: state.phase === 'killed' ? '2026-01-01T00:00:01Z' : '0001-01-01T00:00:00Z' },
     }]);
   };
-  const options = { workspace: '/work', results, docker, endpoints,
+  const options = { workspace: '/work', results, docker, endpoints, beforeKill: async () => {},
     kill: async () => { state.phase = 'killed'; } };
   return { results, state, options, async close() {
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
@@ -77,6 +77,7 @@ test('refuses foreign ownership or an exit that was not the controlled SIGKILL',
       actual: 'foreign',
       expected: BENCHMARK_PROJECT,
     });
+
     f.state.wrongOwner = false;
     f.state.wrongIp = true;
     await assert.rejects(killQuiverPublishers(f.options), /Pressure endpoint is not the owned/u);
@@ -89,6 +90,31 @@ test('refuses foreign ownership or an exit that was not the controlled SIGKILL',
     f.state.oom = false;
     f.state.exitCode = 0;
     await assert.rejects(killQuiverPublishers(f.options), /did not exit from SIGKILL/u);
+  } finally { await f.close(); }
+});
+
+test('runs the final backlog guard after identity capture with no intervening Docker operation', async () => {
+  const f = await fixture();
+  try {
+    const events: string[] = [];
+    await killQuiverPublishers({
+      ...f.options,
+      docker: args => { events.push(args[0]); return f.options.docker(args); },
+      beforeKill: async () => { events.push('backlog'); },
+      kill: async () => { events.push('kill'); await f.options.kill(); },
+    });
+    assert.deepEqual(events, ['ps', 'inspect', 'ps', 'inspect', 'backlog', 'kill', 'ps', 'inspect']);
+  } finally { await f.close(); }
+});
+
+test('does not SIGKILL if the final backlog guard rejects after identity capture', async () => {
+  const f = await fixture();
+  try {
+    await assert.rejects(killQuiverPublishers({
+      ...f.options,
+      beforeKill: async () => { throw new Error('No outstanding work'); },
+    }), /No outstanding work/u);
+    assert.equal(f.state.phase, 'running');
   } finally { await f.close(); }
 });
 

@@ -651,10 +651,11 @@ async function benchmark(
       crashAfterSeconds: options.crashAfterSeconds,
       dataflowAdmin: `http://${network.dataflow}:32011`,
       results: path.join(directory, 'results'),
-      kill: async () => {
+      kill: async beforeKill => {
         killedPublishers = await killQuiverPublishers({
           workspace, results: path.join(directory, 'results'), endpoints: crashEndpoints,
           docker: args => run('docker', args, env),
+          beforeKill,
           kill: async () => {
             await composeAsync(project, env, ['--profile', 'benchmark', 'kill', '--signal', 'SIGKILL', 'dataflow-1']);
           },

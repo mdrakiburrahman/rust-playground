@@ -513,6 +513,10 @@ for disk usage, backlog, persistence and drain rates.
 --crash-after waits at least the requested delay after persistence starts,
 then waits for a positive Quiver backlog while load is still running (up to
 10 minutes). It fails without killing if there is no outstanding work to replay.
+The final backlog scrape runs after process-identity capture, immediately before
+the kill command with no intervening logging or Docker inspection. This narrows
+but does not eliminate the scrape-to-SIGKILL race; a drained-before-kill run still
+fails unless actual replay is observed.
 It sends SIGKILL to the DFE collector without a drain, then restarts
 it with the same WAL and instance key. Replayed batches rebind to the successor's
 table leases. The generator retries through the outage; failed generation is

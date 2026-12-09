@@ -24,8 +24,8 @@ export interface QuiverCrashOptions {
   crashAfterSeconds: number;
   dataflowAdmin: string;
   results: string;
-  /** SIGKILLs the Dataflow publisher; no graceful drain runs. */
-  kill: () => Promise<void>;
+  /** Captures identity, then awaits beforeKill immediately before SIGKILL with no intervening I/O. */
+  kill: (beforeKill: () => Promise<void>) => Promise<void>;
   /** Restarts Dataflow on the same Quiver directory and waits for health. */
   restart: () => Promise<void>;
   log: (message: string) => void;
@@ -91,8 +91,13 @@ export async function runQuiverCrash(options: QuiverCrashOptions): Promise<Quive
       if (beforeKill && options.loadEnded.aborted) {
         throw new Error('Load generation ended before the Quiver crash; use a --crash-after shorter than --warmup + --measure');
       }
-      last = await sample() ?? last;
-      if (last && ready(last)) return last;
+      const current = await sample();
+      options.checkRunning();
+      if (beforeKill && options.loadEnded.aborted) {
+        throw new Error('Load generation ended before the Quiver crash; use a --crash-after shorter than --warmup + --measure');
+      }
+      last = current ?? last;
+      if (current && ready(current)) return current;
       if (Date.now() >= deadline) return beforeKill ? undefined : last;
       await delay(interval);
     }
@@ -112,14 +117,15 @@ export async function runQuiverCrash(options: QuiverCrashOptions): Promise<Quive
     await delay(Math.min(interval, Math.max(0, crashAt - Date.now())));
   }
   options.log('Waiting for an outstanding Quiver batch before SIGKILL');
-  const beforeCrash = await waitUntil(options.startTimeoutMs ?? 600_000,
-    (current) => current.dataflow.backlog > 0, true);
-  if (!beforeCrash) throw new Error('Dataflow has no outstanding Quiver batch; refusing a crash with nothing to replay');
-  options.log(
-    `SIGKILL dataflow-1 with ${beforeCrash.dataflow.backlog} batches still on disk (not yet in Delta)`,
-  );
-  const killed = Date.now();
-  await options.kill();
+  let beforeCrash: Record<Pool, PoolSample> | undefined;
+  let killed = 0;
+  await options.kill(async () => {
+    beforeCrash = await waitUntil(options.startTimeoutMs ?? 600_000,
+      (current) => current.dataflow.backlog > 0, true);
+    if (!beforeCrash) throw new Error('Dataflow has no outstanding Quiver batch; refusing a crash with nothing to replay');
+    killed = Date.now();
+  });
+  if (!beforeCrash) throw new Error('SIGKILL did not run the required Quiver backlog check');
   options.log('Restarting Dataflow on its Quiver directory');
   await options.restart();
   const restarted = Date.now();

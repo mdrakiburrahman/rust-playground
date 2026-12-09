@@ -70,7 +70,8 @@ async function pressureIdentity(endpoint: string, pool: Pool): Promise<string> {
 }
 
 export async function killQuiverPublishers(options: {
-  workspace: string; results: string; docker: Docker; endpoints: Record<Pool, string>; kill: () => Promise<void>;
+  workspace: string; results: string; docker: Docker; endpoints: Record<Pool, string>;
+  beforeKill: () => Promise<void>; kill: () => Promise<void>;
 }): Promise<KilledPublishers> {
   const id = runId(options.results);
   const before = await Promise.all((['dataflow'] as const).map(async pool => {
@@ -81,6 +82,7 @@ export async function killQuiverPublishers(options: {
       'Collector process changed during crash identity capture');
     return { pool, process, instance };
   }));
+  await options.beforeKill();
   await options.kill();
   const publishers = before.map(({ pool, process, instance }): KilledPublisher => {
     const after = processIdentity(options.workspace, pool, options.endpoints[pool], options.docker);
