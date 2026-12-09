@@ -10,7 +10,7 @@ remains responsible for schema parsing, validation, canonicalization and promoti
 | Existing contract | `npx --no-install nx run arrowcol-sdk-gen:build-contract --registry=hosted --table=telemetry.prod.events --schema-version=1` |
 | Optional protoc backend | `npx --no-install nx run arrowcol-protoc:build-contract --registry=local --definition=schemas/events.sql` |
 | Tool checks | `npx --no-install nx run arrowcol-sdk-gen-tool:verify` |
-| DsMainDev schema sync | `npx --no-install nx run arrowcol-sdk-gen-tool:dmvcollector-sync --catalog=<DsMainDev arrowcol-dmv-catalog.json> --commit=<full sha>` reads the combined catalog and rewrites `catalog/dmvcollector.sql`, `catalog/xevent.sql` and the `dmvcollector` section of `catalog/dmv-catalog.json`, preserving families, column source mappings and contract paths; add `--check` to fail on drift instead |
+| DsMainDev schema sync | `npx --no-install nx run arrowcol-sdk-gen-tool:telemetrycollector-sync --catalog=<DsMainDev arrowcol-dmv-catalog.json> --commit=<full sha>` reads the combined catalog and rewrites `catalog/dmvcollector.sql`, `catalog/xevent.sql` and the `dmvcollector` section of `catalog/dmv-catalog.json`, preserving families, column source mappings and contract paths; add `--check` to fail on drift instead |
 | Live browser checks | `npx --no-install nx run arrowcol-sdk-gen:catalog-ui-e2e` against the running UI |
 | Restart persistence | Run `npx --no-install tsx tools/libs/arrowcol-sdk-gen/test/catalog-restart.e2e.ts capture`, restart the UI, then rerun with `verify` |
 

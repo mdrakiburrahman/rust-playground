@@ -3,7 +3,7 @@ import { parseArgs } from 'node:util';
 import {
   catalogSource, collectorDdl, collectorDdlFile, collectorSourceKey, collectorSourceText, dmvCatalog, formatCatalogSource,
   importCollectorSnapshot, legacyFixture, xeventDdlFile, type DmvCatalogSource,
-} from './nuget-dmv.js';
+} from './nuget-telemetry.js';
 
 const { values } = parseArgs({
   options: { catalog: { type: 'string' }, commit: { type: 'string' }, check: { type: 'boolean', default: false } },
@@ -11,7 +11,7 @@ const { values } = parseArgs({
 
 try {
   if (!values.catalog || !values.commit) {
-    throw new Error('Use dmvcollector-sync.ts --catalog <DsMainDev arrowcol-dmv-catalog.json> --commit <full sha> [--check]');
+    throw new Error('Use telemetrycollector-sync.ts --catalog <DsMainDev arrowcol-dmv-catalog.json> --commit <full sha> [--check]');
   }
   const { source: collector, definitions } = importCollectorSnapshot(readFileSync(values.catalog), values.commit);
   const current = JSON.parse(readFileSync(catalogSource, 'utf8')) as DmvCatalogSource;
@@ -37,6 +37,6 @@ try {
   console.log(`dmvcollector: ${count('dmvcollector')} datasets, xevent: ${count('xevent')} datasets, ` +
     `sha256 ${collector.sha256}, ${values.check ? 'match the checked-in copy' : 'written'}`);
 } catch (error) {
-  console.error(`dmvcollector-sync: ${error instanceof Error ? error.message : String(error)}`);
+  console.error(`telemetrycollector-sync: ${error instanceof Error ? error.message : String(error)}`);
   process.exitCode = 1;
 }

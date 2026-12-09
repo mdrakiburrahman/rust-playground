@@ -5,7 +5,7 @@ import test from 'node:test';
 import {
   collectorDdl, collectorDdlFile, collectorSnapshot, collectorSourceKey, collectorSourceText, datasetDdl, dmvCatalog,
   dmvDefinitions, formatCatalogSource, importCollectorSnapshot, xeventDdlFile, type DmvCatalogSource,
-} from '../src/nuget-dmv.js';
+} from '../src/nuget-telemetry.js';
 
 const fixture = readFileSync('projects/loadtest/schemas/sqlserver.sql', 'utf8');
 const catalogText = readFileSync('tools/libs/arrowcol-sdk-gen/catalog/dmv-catalog.json', 'utf8').replace(/\r\n/g, '\n');
