@@ -1,8 +1,8 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import {
-  catalogSource, collectorDdlFile, collectorSourceKey, collectorSourceText, dmvCatalog, formatCatalogSource,
-  importCollectorSnapshot, legacyFixture, type DmvCatalogSource,
+  catalogSource, collectorDdl, collectorDdlFile, collectorSourceKey, collectorSourceText, dmvCatalog, formatCatalogSource,
+  importCollectorSnapshot, legacyFixture, xeventDdlFile, type DmvCatalogSource,
 } from './nuget-dmv.js';
 
 const { values } = parseArgs({
@@ -18,9 +18,14 @@ try {
   const next: DmvCatalogSource = {
     ...current, sources: { ...current.sources, [collectorSourceKey]: collectorSourceText(collector) }, dmvcollector: collector,
   };
-  const count = dmvCatalog(readFileSync(legacyFixture, 'utf8'), next, definitions)
-    .filter(dataset => dataset.family === 'dmvcollector').length;
-  const files: [string, string][] = [[catalogSource, formatCatalogSource(next)], [collectorDdlFile, definitions]];
+  const datasets = dmvCatalog(readFileSync(legacyFixture, 'utf8'), next, definitions)
+    .filter(dataset => dataset.family === 'dmvcollector' || dataset.family === 'xevent');
+  const count = (family: string) => datasets.filter(dataset => dataset.family === family).length;
+  const files: [string, string][] = [
+    [catalogSource, formatCatalogSource(next)],
+    [collectorDdlFile, collectorDdl(collector, datasets.filter(dataset => dataset.family === 'dmvcollector'))],
+    [xeventDdlFile, collectorDdl(collector, datasets.filter(dataset => dataset.family === 'xevent'), 'xevent')],
+  ];
   if (values.check) {
     const stale = files.filter(([path, text]) => !existsSync(path) || readFileSync(path, 'utf8').replace(/\r\n/g, '\n') !== text);
     if (stale.length) {
@@ -29,7 +34,8 @@ try {
   } else {
     for (const [path, text] of files) writeFileSync(path, text);
   }
-  console.log(`dmvcollector: ${count} datasets, sha256 ${collector.sha256}, ${values.check ? 'match the checked-in copy' : 'written'}`);
+  console.log(`dmvcollector: ${count('dmvcollector')} datasets, xevent: ${count('xevent')} datasets, ` +
+    `sha256 ${collector.sha256}, ${values.check ? 'match the checked-in copy' : 'written'}`);
 } catch (error) {
   console.error(`dmvcollector-sync: ${error instanceof Error ? error.message : String(error)}`);
   process.exitCode = 1;

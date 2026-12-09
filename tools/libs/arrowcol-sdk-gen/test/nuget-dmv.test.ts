@@ -4,13 +4,15 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
   collectorDdl, collectorDdlFile, collectorSnapshot, collectorSourceKey, collectorSourceText, datasetDdl, dmvCatalog,
-  dmvDefinitions, formatCatalogSource, importCollectorSnapshot, type DmvCatalogSource,
+  dmvDefinitions, formatCatalogSource, importCollectorSnapshot, xeventDdlFile, type DmvCatalogSource,
 } from '../src/nuget-dmv.js';
 
 const fixture = readFileSync('projects/loadtest/schemas/sqlserver.sql', 'utf8');
 const catalogText = readFileSync('tools/libs/arrowcol-sdk-gen/catalog/dmv-catalog.json', 'utf8').replace(/\r\n/g, '\n');
 const source = JSON.parse(catalogText) as DmvCatalogSource;
-const collectorText = readFileSync(collectorDdlFile, 'utf8').replace(/\r\n/g, '\n');
+const dmvcollectorText = readFileSync(collectorDdlFile, 'utf8').replace(/\r\n/g, '\n');
+const xeventText = readFileSync(xeventDdlFile, 'utf8').replace(/\r\n/g, '\n');
+const collectorText = `${dmvcollectorText}\n${xeventText}`;
 const commit = '0123456789abcdef0123456789abcdef01234567';
 const snapshot = (datasets: object[]) => `${JSON.stringify({ version: 1, datasets }, null, 2).replace(/\n/g, '\r\n')}\n`;
 const sample = {
@@ -49,7 +51,7 @@ test('catalog keeps the legacy tables and adds PaaS families, one bounded table 
   const datasets = dmvCatalog(fixture, source, collectorText);
   const count = (family: string) => datasets.filter(dataset => dataset.family === family).length;
   assert.deepEqual([datasets.length, count('sqlserver_dmv_v2'), count('sqldb_single_database'), count('sqldb_elastic_pool'),
-    count('sqlmi'), count('dmv'), count('dmvcollector')], [416, 32, 9, 7, 9, 83, 276]);
+    count('sqlmi'), count('dmv'), count('dmvcollector'), count('xevent')], [2477, 32, 9, 7, 9, 83, 276, 2061]);
   assert.equal(new Set(datasets.map(dataset => dataset.table)).size, datasets.length);
   const legacy = dmvDefinitions(fixture);
   for (const dataset of datasets.filter(dataset => dataset.family === 'sqlserver_dmv_v2')) {
@@ -116,14 +118,40 @@ test('reject DmvCollector catalogs that would not rebuild byte for byte', () => 
   reject(snapshot([{ ...sample, columns: [{ name: 'wait_type', type: 'NVARCHAR', nullable: true }] }]), /Unsupported column/);
   reject(snapshot([sample, { ...sample, dataset: 'example_copy' }]), /Duplicate DDL table/);
   reject(snapshot([sample]), /full 40-character/, commit.slice(0, 8));
+  reject(snapshot([{ ...sample, family: 'other' }]), /family other/);
+  reject(snapshot([{ ...sample, contract: 'arrow-contracts/other' }]), /Unsupported contract path/);
+  reject(snapshot([{ ...sample, columns: [{ ...sample.columns[0], source: '' }] }]), /Unsupported column source/);
+});
+
+test('import mixed DmvCollector and XEvent snapshots without losing source mappings or contract paths', () => {
+  const xevent = {
+    ...sample, family: 'xevent', dataset: 'login_adp_event', table: 'telemetry.xevent.login_adp_event',
+    columns: [
+      { name: 'sessionname', type: 'STRING', nullable: true, source: 'sessionName' },
+      { name: 'constructor', type: 'STRING', nullable: true },
+    ],
+    contract: 'arrow-contracts/xevent.login_adp_event',
+  };
+  const text = snapshot([sample, xevent]).replace(/\n$/, '\r\n');
+  const { source: collector, definitions } = importCollectorSnapshot(Buffer.from(text), commit);
+  assert.equal(collectorSnapshot(collector, definitions), text);
+  assert.equal(collector.finalNewline, '\r\n');
+  assert.deepEqual(collector.datasets[1].columnSources, { sessionname: 'sessionName' });
+  const datasets = dmvCatalog(fixture, { ...source, dmvcollector: collector }, definitions);
+  assert.deepEqual(datasets.filter(dataset => dataset.family === 'xevent'), [{ ...xevent, optional: false }]);
+  assert.throws(() => collectorSnapshot({
+    ...collector, datasets: [collector.datasets[0], { ...collector.datasets[1], columnSources: { missing: 'source' } }],
+  }, definitions), /source mapping missing has no column/);
 });
 
 test('the checked-in DmvCollector copy rebuilds the pinned DsMainDev catalog byte for byte', () => {
   const collector = source.dmvcollector!;
   assert.equal(createHash('sha256').update(collectorSnapshot(collector, collectorText)).digest('hex'), collector.sha256);
   assert.equal(source.sources[collectorSourceKey], collectorSourceText(collector));
-  const datasets = dmvCatalog(fixture, source, collectorText).filter(dataset => dataset.family === 'dmvcollector');
-  assert.equal(collectorDdl(collector, datasets), collectorText);
+  const datasets = dmvCatalog(fixture, source, collectorText)
+    .filter(dataset => dataset.family === 'dmvcollector' || dataset.family === 'xevent');
+  assert.equal(collectorDdl(collector, datasets.filter(dataset => dataset.family === 'dmvcollector')), dmvcollectorText);
+  assert.equal(collectorDdl(collector, datasets.filter(dataset => dataset.family === 'xevent'), 'xevent'), xeventText);
 });
 
 test('format the catalog source exactly as it is checked in', () => {
