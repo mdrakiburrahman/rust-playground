@@ -31,6 +31,7 @@ constant and varies replicas and `--num-cores`, not an unused side deployment.
 | Reference | Contents |
 | --- | --- |
 | [Performance controls](../../docs/arrowcol-dataflow/PERFORMANCE.md) | Parquet, runtime, bounded batching and rebuild-only allocator/CPU settings |
+| [Entra Auth](../../docs/arrowcol-dataflow/AUTHENTICATION.md) | Sidecar validation, declarative claim rules, sender credentials and fail-closed admission |
 
 ```bash
 npx --no-install nx run arrowcol-dataflow-rust:build

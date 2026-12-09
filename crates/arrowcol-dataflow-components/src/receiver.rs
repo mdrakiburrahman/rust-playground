@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use arrow_array::RecordBatch;
 use arrowcol_catalog::FlightSqlDdlHandler;
 use arrowcol_flight::{
-    AllowAllAuthenticator, ArrowColFlightService, BatchAdmission, DrainController, DrainOutcome, PutResultEmitter,
+    AllowAllAuthenticator, ArrowColFlightService, Authenticator, BatchAdmission, DrainController, DrainOutcome, PutResultEmitter,
     RuntimeError, RuntimeResult, StreamAbortReason, StreamCompletion, StreamContext, StreamLifecycle, StreamSummary,
 };
 use arrowcol_protocol::{
@@ -443,6 +443,7 @@ impl StreamLifecycle for DfeStreamLifecycle {
 }
 
 struct ArrowFlightReceiver {
+    authenticator: Arc<dyn Authenticator>,
     config: FlightReceiverConfig,
     routing: Arc<dyn RoutingStore>,
     metrics: Arc<RuntimeMetrics>,
@@ -471,8 +472,17 @@ fn create_receiver(
     node: NodeId,
     node_config: Arc<NodeUserConfig>,
     receiver_config: &ReceiverConfig,
-    _capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities,
+    capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities,
 ) -> Result<ReceiverWrapper<OtapPdata>, otel_arrow_dfe_config::error::Error> {
+    let authorizer = capabilities
+        .optional_shared::<otel_arrow_dfe_engine::capability::auth::bearer_token_authorizer::BearerTokenAuthorizer>()
+        .map_err(|error| config_error(error.to_string()))?;
+    let authenticator: Arc<dyn Authenticator> = match authorizer {
+        Some(authorizer) => Arc::new(crate::entra_auth::CapabilityAuthenticator {
+            authorizer: Arc::from(authorizer),
+        }),
+        None => Arc::new(allow_all_authenticator().map_err(config_error)?),
+    };
     let mut config: FlightReceiverConfig = parse_config(&node_config.config)?;
     config.apply_environment().map_err(config_error)?;
     if let Some(generation) = crate::config::process_cloud_generation() {
@@ -514,6 +524,7 @@ fn create_receiver(
     );
     Ok(ReceiverWrapper::shared(
         ArrowFlightReceiver {
+            authenticator,
             direct_topology: crate::topology::is_direct_collector(&pipeline, &pipeline.node_id())
                 && !config.native_quiver,
             config,
@@ -597,10 +608,7 @@ impl receiver::Receiver<OtapPdata> for ArrowFlightReceiver {
         let service = ArrowColFlightService::new(
             ImplementationPool::Dataflow,
             catalog,
-            Arc::new(
-                allow_all_authenticator()
-                    .map_err(|error| receiver_error(&effect_handler, ReceiverErrorKind::Configuration, error))?,
-            ),
+            Arc::clone(&self.authenticator),
             admission_trait,
             limits.clone(),
         )

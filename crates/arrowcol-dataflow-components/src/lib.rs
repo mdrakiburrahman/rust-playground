@@ -16,6 +16,7 @@
 mod catalogs;
 mod config;
 mod envelope;
+mod entra_auth;
 mod exporter;
 mod flight_exporter;
 mod isolation;
@@ -26,6 +27,7 @@ mod shutdown;
 mod topology;
 
 pub use arrow_deltalake::delta::initialize_shared_io;
+pub use entra_auth::{ENTRA_AUTH_EXTENSION, ENTRA_AUTH_URN};
 pub use config::{
     AdaptiveFileConfig, BatchCapacity, CatalogConfig, CommitConfig, DeltaExporterConfig, FileBatchConfig,
     FlightReceiverConfig, RegistrationConfig, RoutingStoreConfig, RuntimeLimitsConfig, SqlServerConnectionConfig,
