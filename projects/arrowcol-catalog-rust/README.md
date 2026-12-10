@@ -12,6 +12,7 @@
 | `cargo run -p arrowcol-catalog-rust -- --listen 0.0.0.0:8817 --warehouse-root out/warehouse --state-dir out/catalog --ddl-identity-secret-file out/internal-hmac` | Hydrate committed Delta tables; the mounted internal HMAC key is required for catalog DDL; optionally add `--ddl-dir <seed-directory>` for single-statement `.sql` seeds |
 | `--ddl-auth-mode dev_only_allow_unsigned` | Explicit local-development escape hatch for unsigned DDL; never use in a deployed runtime |
 | `--ingestion-layout` | DFE warehouse mode: keep logical ingress schemas separate from normalized physical columns and the `__arrowcol_ingestion` partition; adopt only schema-compatible bootstrapped tables. |
+| `--bootstrap-concurrency <N>` / `ARROWCOL_CATALOG_BOOTSTRAP_CONCURRENCY` | Startup-only Delta read/create parallelism for index recovery and `--ddl-dir` seeds (default `16`, must be positive). Events keep sorted seed-file order; serving starts only after every seed succeeds. |
 | `cargo run -p arrowcol-catalog-rust -- --healthcheck` | Check the local CES endpoint |
 | `npx nx run arrowcol-catalog-rust:verify` | Format, lint, build, tests and Rustdoc |
 | `npx nx run arrowcol-catalog-rust:image-smoke` | Build and probe the standalone runtime image |

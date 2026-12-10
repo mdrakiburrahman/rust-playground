@@ -48,6 +48,8 @@ pub struct CatalogConfig {
     pub retained_events: usize,
     /// Keep ingress schemas logical while storing the DFE ingestion partition physically.
     pub ingestion_layout: bool,
+    /// Maximum concurrent per-table Delta reads/creates while opening; serving still waits for all.
+    pub bootstrap_concurrency: usize,
 }
 
 #[derive(Clone)]
@@ -55,6 +57,30 @@ struct Table {
     history: Vec<CatalogSchemaVersion>,
     location: String,
     delta_version: u64,
+}
+
+/// A managed CREATE seed whose Delta work may overlap other independent seeds.
+struct Seed {
+    file: PathBuf,
+    sql: String,
+    statement: SparkStatement,
+    identity: TableIdentity,
+    location: String,
+}
+
+/// DDL whose Delta commit finished, awaiting catalog state and CES publication.
+struct Commit {
+    identity: TableIdentity,
+    current_version: Option<u64>,
+    table: Table,
+    kind: rpc::EventType,
+    disposition: DdlCompletionDisposition,
+    dropped: bool,
+}
+
+enum Prepared {
+    Done(Option<DdlCompletion>),
+    Committed(Box<Commit>),
 }
 
 struct State {
@@ -128,6 +154,9 @@ impl CatalogService {
         if config.retained_events == 0 {
             bail!("retained_events must be positive");
         }
+        if config.bootstrap_concurrency == 0 {
+            bail!("bootstrap_concurrency must be positive");
+        }
         std::fs::create_dir_all(&config.state_dir)?;
         if !config.warehouse_root.contains("://") {
             std::fs::create_dir_all(&config.warehouse_root)?;
@@ -172,11 +201,20 @@ impl CatalogService {
         {
             discover_tables(&root, &root, &mut indexes)?;
         }
-        for entry in indexes {
+        let mut seen = std::collections::BTreeSet::new();
+        indexes.retain(|entry| seen.insert((entry.identity.clone(), entry.location.clone())));
+        // Read Delta logs concurrently, but recover in index order exactly as a serial scan would.
+        let mut reads = futures::stream::iter(indexes)
+            .map(|entry| async move {
+                let snapshot = read_delta(&entry.location).await;
+                (entry, snapshot)
+            })
+            .buffered(service.config.bootstrap_concurrency);
+        while let Some((entry, snapshot)) = reads.next().await {
             if service.state.lock().await.tables.contains_key(&entry.identity) {
                 continue;
             }
-            if let Some(snapshot) = read_delta(&entry.location).await? {
+            if let Some(snapshot) = snapshot? {
                 if service.config.ingestion_layout && !snapshot.properties.contains_key(HISTORY_KEY) {
                     // A supported bootstrap creates physical tables, not client schemas. Only
                     // a matching CREATE may adopt them; never expose physical columns to Flight.
@@ -205,37 +243,82 @@ impl CatalogService {
                 .collect::<std::io::Result<Vec<_>>>()?;
             files.retain(|path| path.extension().is_some_and(|extension| extension == "sql"));
             files.sort();
+            let mut batch: Vec<Seed> = Vec::new();
             for file in files {
                 let sql = std::fs::read_to_string(&file)?;
                 let statement = service.parser.parse_statement(&sql)?;
-                if let SparkStatement::CreateTable(create) = &statement {
+                let target = if let SparkStatement::CreateTable(create) = &statement {
                     let identity = name_identity(&create.name)?;
-                    if service.state.lock().await.tables.contains_key(&identity) {
-                        continue;
-                    }
                     let location = create
                         .metadata
                         .location
                         .clone()
                         .unwrap_or_else(|| service.default_location(&identity));
-                    if let Some(snapshot) = read_delta(&location).await?
-                        && snapshot.properties.get(DROPPED_KEY).is_none_or(|value| value != "true")
-                        && (!service.config.ingestion_layout || snapshot.properties.contains_key(HISTORY_KEY))
-                    {
-                        let table = service.recover_table(identity.clone(), location.clone(), snapshot)?;
-                        service.persist_index(&identity, &location)?;
-                        service.store.hydrate_committed(table.history.clone()).await?;
-                        service.state.lock().await.tables.insert(identity, table);
-                        continue;
-                    }
+                    Some((identity, location))
+                } else {
+                    None
+                };
+                // Independent CREATEs overlap; other DDL or a repeated table/location is a barrier.
+                if target.as_ref().is_none_or(|(identity, location)| {
+                    batch
+                        .iter()
+                        .any(|seed| seed.identity == *identity || seed.location == *location)
+                }) {
+                    service.seed_tables(std::mem::take(&mut batch)).await?;
                 }
-                service
-                    .apply_sql(&sql)
-                    .await
-                    .with_context(|| format!("seed {}", file.display()))?;
+                if let Some((identity, location)) = target {
+                    batch.push(Seed {
+                        file,
+                        sql,
+                        statement,
+                        identity,
+                        location,
+                    });
+                } else {
+                    service
+                        .apply_sql(&sql)
+                        .await
+                        .with_context(|| format!("seed {}", file.display()))?;
+                }
             }
+            service.seed_tables(batch).await?;
         }
         Ok(service)
+    }
+
+    /// Runs independent seed CREATEs concurrently, then publishes them in file order so
+    /// catalog state and CES event IDs match a serial bootstrap.
+    async fn seed_tables(&self, seeds: Vec<Seed>) -> Result<()> {
+        let mut prepared = futures::stream::iter(seeds)
+            .map(|seed| {
+                let service = self.clone();
+                tokio::spawn(async move {
+                    let file = seed.file.display().to_string();
+                    service.seed_table(seed).await.with_context(|| format!("seed {file}"))
+                })
+            })
+            .buffered(self.config.bootstrap_concurrency);
+        while let Some(prepared) = prepared.next().await {
+            self.publish(prepared.context("seed task failed")??).await?;
+        }
+        Ok(())
+    }
+
+    async fn seed_table(&self, seed: Seed) -> Result<Prepared> {
+        if self.state.lock().await.tables.contains_key(&seed.identity) {
+            return Ok(Prepared::Done(None));
+        }
+        if let Some(snapshot) = read_delta(&seed.location).await?
+            && snapshot.properties.get(DROPPED_KEY).is_none_or(|value| value != "true")
+            && (!self.config.ingestion_layout || snapshot.properties.contains_key(HISTORY_KEY))
+        {
+            let table = self.recover_table(seed.identity.clone(), seed.location.clone(), snapshot)?;
+            self.persist_index(&seed.identity, &seed.location)?;
+            self.store.hydrate_committed(table.history.clone()).await?;
+            self.state.lock().await.tables.insert(seed.identity, table);
+            return Ok(Prepared::Done(None));
+        }
+        self.prepare_sql(&seed.sql, &seed.statement, None).await
     }
 
     /// Returns the immutable in-memory store used by local schema validators.
@@ -514,11 +597,23 @@ impl CatalogService {
             state.namespaces = namespaces;
             return Ok(None);
         }
-        let identity = statement_identity(&statement)?;
+        let prepared = self.prepare_sql(sql, &statement, candidate).await?;
+        self.publish(prepared).await
+    }
+
+    /// Validates table DDL and commits its Delta change without publishing catalog state or
+    /// CES events. Callers must serialize statements that share a table or location.
+    async fn prepare_sql(
+        &self,
+        sql: &str,
+        statement: &SparkStatement,
+        candidate: Option<&CatalogSchemaVersion>,
+    ) -> Result<Prepared> {
+        let identity = statement_identity(statement)?;
         for _ in 0..5 {
             let current = self.state.lock().await.tables.get(&identity).cloned();
             let mut bootstrap_version = None;
-            let (mut history, location, kind, disposition, dropped) = match &statement {
+            let (mut history, location, kind, disposition, dropped) = match statement {
                 SparkStatement::CreateTable(create_ast) => {
                     reject_internal(create_ast.metadata.properties.keys())?;
                     arrowcol_props::validate_table_properties(&create_ast.metadata.properties)?;
@@ -526,10 +621,10 @@ impl CatalogService {
                         let schema = current.history.last().context("empty catalog history")?;
                         if let Some(candidate) = candidate {
                             if current.history.first() == Some(candidate) {
-                                return Ok(Some(DdlCompletion::from_committed(
+                                return Ok(Prepared::Done(Some(DdlCompletion::from_committed(
                                     candidate,
                                     DdlCompletionDisposition::AlreadyApplied,
-                                )));
+                                ))));
                             }
                             bail!("candidate conflicts with the registered table identity, schema or policy");
                         }
@@ -546,10 +641,10 @@ impl CatalogService {
                         if create_ast.if_not_exists
                             || (create.fields() == schema.fields() && metadata == *schema.metadata())
                         {
-                            return Ok(Some(DdlCompletion::from_committed(
+                            return Ok(Prepared::Done(Some(DdlCompletion::from_committed(
                                 schema,
                                 DdlCompletionDisposition::AlreadyApplied,
-                            )));
+                            ))));
                         }
                         bail!("table {identity} already exists");
                     }
@@ -621,10 +716,10 @@ impl CatalogService {
                                 && field.comment() == addition.comment()
                         })
                     }) {
-                        return Ok(Some(DdlCompletion::from_committed(
+                        return Ok(Prepared::Done(Some(DdlCompletion::from_committed(
                             head,
                             DdlCompletionDisposition::AlreadyApplied,
-                        )));
+                        ))));
                     }
                     let mut fields = head.fields().to_vec();
                     let mut position = head.next_position()?;
@@ -670,10 +765,10 @@ impl CatalogService {
                     metadata.properties.extend(properties.clone());
                     arrowcol_props::validate_table_properties(&metadata.properties)?;
                     if metadata == *head.metadata() {
-                        return Ok(Some(DdlCompletion::from_committed(
+                        return Ok(Prepared::Done(Some(DdlCompletion::from_committed(
                             head,
                             DdlCompletionDisposition::AlreadyApplied,
-                        )));
+                        ))));
                     }
                     history.push(
                         CatalogSchemaVersion::new(
@@ -706,10 +801,10 @@ impl CatalogService {
                     }
                     arrowcol_props::validate_table_properties(&metadata.properties)?;
                     if metadata == *head.metadata() {
-                        return Ok(Some(DdlCompletion::from_committed(
+                        return Ok(Prepared::Done(Some(DdlCompletion::from_committed(
                             head,
                             DdlCompletionDisposition::AlreadyApplied,
-                        )));
+                        ))));
                     }
                     history.push(
                         CatalogSchemaVersion::new(
@@ -732,7 +827,7 @@ impl CatalogService {
                 SparkStatement::DropTable { if_exists, .. } => {
                     let Some(current) = &current else {
                         if *if_exists {
-                            return Ok(None);
+                            return Ok(Prepared::Done(None));
                         }
                         bail!("table {identity} not found");
                     };
@@ -814,46 +909,56 @@ impl CatalogService {
             } else {
                 self.store.remove_committed(&identity).await?;
             }
-            let head = history.last().context("empty committed history")?;
-            let completion = DdlCompletion::from_committed(head, disposition);
-            let mut state = self.state.lock().await;
-            if current
-                .as_ref()
-                .is_some_and(|table| table.delta_version == delta_version)
-            {
-                return Ok(Some(DdlCompletion::from_committed(
-                    head,
-                    DdlCompletionDisposition::AlreadyApplied,
-                )));
-            }
-            state.event_id = state.event_id.checked_add(1).context("catalog event ID exhausted")?;
-            let event = rpc::ChangeEvent {
-                position: Some(position(&state)),
-                event_type: kind as i32,
-                table: Some(table_request(&identity)),
-                schema_version: head.version().get(),
-            };
-            if dropped {
-                state.tables.remove(&identity);
-            } else {
-                state.tables.insert(
-                    identity,
-                    Table {
-                        history,
-                        location,
-                        delta_version,
-                    },
-                );
-            }
-            state.events.push_back(event.clone());
-            while state.events.len() > self.config.retained_events {
-                state.events.pop_front();
-            }
-            // No listener is not an error; replay is retained under the same lock.
-            let _ = self.events.send(event);
-            return Ok(Some(completion));
+            return Ok(Prepared::Committed(Box::new(Commit {
+                identity,
+                current_version: current.map(|table| table.delta_version),
+                table: Table {
+                    history,
+                    location,
+                    delta_version,
+                },
+                kind,
+                disposition,
+                dropped,
+            })));
         }
         bail!("catalog changed repeatedly; retry DDL after concurrent writers settle")
+    }
+
+    /// Registers committed DDL and assigns its CES event under the state lock.
+    async fn publish(&self, prepared: Prepared) -> Result<Option<DdlCompletion>> {
+        let commit = match prepared {
+            Prepared::Done(completion) => return Ok(completion),
+            Prepared::Committed(commit) => *commit,
+        };
+        let head = commit.table.history.last().context("empty committed history")?;
+        let completion = DdlCompletion::from_committed(head, commit.disposition);
+        let mut state = self.state.lock().await;
+        if commit.current_version == Some(commit.table.delta_version) {
+            return Ok(Some(DdlCompletion::from_committed(
+                head,
+                DdlCompletionDisposition::AlreadyApplied,
+            )));
+        }
+        state.event_id = state.event_id.checked_add(1).context("catalog event ID exhausted")?;
+        let event = rpc::ChangeEvent {
+            position: Some(position(&state)),
+            event_type: commit.kind as i32,
+            table: Some(table_request(&commit.identity)),
+            schema_version: head.version().get(),
+        };
+        if commit.dropped {
+            state.tables.remove(&commit.identity);
+        } else {
+            state.tables.insert(commit.identity, commit.table);
+        }
+        state.events.push_back(event.clone());
+        while state.events.len() > self.config.retained_events {
+            state.events.pop_front();
+        }
+        // No listener is not an error; replay is retained under the same lock.
+        let _ = self.events.send(event);
+        Ok(Some(completion))
     }
 
     async fn verify_native(&self) -> Result<()> {

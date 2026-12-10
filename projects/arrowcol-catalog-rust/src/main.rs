@@ -39,6 +39,9 @@ struct Args {
     ddl_identity_secret_file: Option<PathBuf>,
     #[arg(long)]
     ingestion_layout: bool,
+    /// Concurrent per-table Delta reads/creates during startup; serving waits for all of them.
+    #[arg(long, env = "ARROWCOL_CATALOG_BOOTSTRAP_CONCURRENCY", default_value = "16")]
+    bootstrap_concurrency: std::num::NonZeroUsize,
     #[arg(long)]
     healthcheck: bool,
     /// Drain and exit when the owner closes redirected stdin.
@@ -125,6 +128,7 @@ async fn main() -> Result<()> {
         ddl_dir: args.ddl_dir,
         retained_events: 4096,
         ingestion_layout: args.ingestion_layout,
+        bootstrap_concurrency: args.bootstrap_concurrency.get(),
     };
     let service = if let Some(path) = args.native_config {
         CatalogService::open_native(config, serde_json::from_slice(&std::fs::read(path)?)?).await?

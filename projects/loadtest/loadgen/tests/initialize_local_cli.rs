@@ -205,6 +205,7 @@ async fn initialized_timestamp_table_survives_catalog_startup_and_logical_regist
         ddl_dir: None,
         retained_events: 4,
         ingestion_layout: false,
+        bootstrap_concurrency: 4,
     };
     let failure = CatalogService::open(config.clone())
         .await
