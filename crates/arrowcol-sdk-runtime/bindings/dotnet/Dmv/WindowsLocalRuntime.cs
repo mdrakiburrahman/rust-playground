@@ -42,12 +42,13 @@ public sealed record WindowsLocalRuntimeOptions(string Root)
     public Action<string>? Log { get; init; }
     /// <summary>
     /// Supplies bearer tokens to a caller collector config whose <c>exporter:arrow_flight</c> sets
-    /// <c>auth: { type: bearer, source: sdk_pipe }</c>. Invoked once per collector request (with a forced refresh
-    /// after the downstream rejected a token, and ahead of expiry), over a private named pipe that only the launched
-    /// collector can use. Return the credential library's current token; the token is never logged or written to disk.
-    /// Requires <see cref="CollectorConfigPath"/>, and start fails unless the config and this option agree.
+    /// <c>auth: { type: bearer, source: sdk_pipe }</c>, over a private named pipe that only the launched collector can
+    /// use. Invoked once per collector request: on first use and ahead of expiry, and with
+    /// <see cref="ForwardingTokenRequest.ForceRefresh"/> set after the downstream rejected a token, when the cache must
+    /// be bypassed. The token is never logged or written to disk. Requires <see cref="CollectorConfigPath"/>, and start
+    /// fails unless the config and this option agree.
     /// </summary>
-    public Func<CancellationToken, ValueTask<ForwardingToken>>? ForwardingTokenProvider { get; init; }
+    public Func<ForwardingTokenRequest, CancellationToken, ValueTask<ForwardingToken>>? ForwardingTokenProvider { get; init; }
     /// <summary>
     /// Bound for each <see cref="ForwardingTokenProvider"/> call, after which it is cancelled and the collector keeps
     /// the batch buffered. Keep it below the collector's 30-second wait for a token.

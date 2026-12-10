@@ -64,11 +64,12 @@ public sealed class ForwardingTokenServerTests
     {
         RequireWindows();
         var expires = DateTimeOffset.UtcNow.AddHours(1);
-        var calls = 0;
-        using var server = ForwardingTokenServer.Start(_ =>
+        var requests = new List<ForwardingTokenRequest>();
+        using var server = ForwardingTokenServer.Start((request, _) =>
         {
-            Interlocked.Increment(ref calls);
-            return ValueTask.FromResult(new ForwardingToken(Token, expires));
+            lock (requests) requests.Add(request);
+            // As MSAL does: the cached token, or a new one when the cache must be bypassed.
+            return ValueTask.FromResult(new ForwardingToken(request.ForceRefresh ? "refreshed" : Token, expires));
         }, TimeSpan.FromSeconds(5), null);
         Assert.StartsWith(@"\\.\pipe\arrowcol-token-", server.PipeName, StringComparison.Ordinal);
 
@@ -78,8 +79,8 @@ public sealed class ForwardingTokenServerTests
         server.Authorize(Process.GetCurrentProcess());
         var response = await early;
         Assert.Equal(new Response(0, Token, DateTimeOffset.FromUnixTimeMilliseconds(expires.ToUnixTimeMilliseconds())), response);
-        Assert.Equal(new Response(0, Token, response!.ExpiresOn), await RequestAsync(server.PipeName, ForceRefresh));
-        Assert.Equal(2, calls);
+        Assert.Equal(new Response(0, "refreshed", response!.ExpiresOn), await RequestAsync(server.PipeName, ForceRefresh));
+        lock (requests) Assert.Equal([new(false), new(true)], requests);
     }
 
     [SupportedOSPlatform("windows")]
@@ -92,7 +93,7 @@ public sealed class ForwardingTokenServerTests
         using var other = Process.Start(new ProcessStartInfo("cmd.exe", "/c ping -n 30 127.0.0.1 >nul") { CreateNoWindow = true, UseShellExecute = false })!;
         try
         {
-            using var server = ForwardingTokenServer.Start(_ =>
+            using var server = ForwardingTokenServer.Start((_, _) =>
             {
                 Interlocked.Increment(ref calls);
                 return ValueTask.FromResult(new ForwardingToken(Token, DateTimeOffset.UtcNow.AddHours(1)));
@@ -114,7 +115,7 @@ public sealed class ForwardingTokenServerTests
     public void PipeIsPrivateToTheCurrentUserAndCannotBeSquatted()
     {
         RequireWindows();
-        using var server = ForwardingTokenServer.Start(_ => throw new InvalidOperationException(), TimeSpan.FromSeconds(5), null);
+        using var server = ForwardingTokenServer.Start((_, _) => throw new InvalidOperationException(), TimeSpan.FromSeconds(5), null);
         var name = server.PipeName[@"\\.\pipe\".Length..];
         using (var client = new NamedPipeClientStream(".", name, PipeDirection.InOut))
         {
@@ -133,7 +134,7 @@ public sealed class ForwardingTokenServerTests
             Assert.Equal(expected, rules);
         }
         var squat = Assert.Throws<System.ComponentModel.Win32Exception>(() =>
-            ForwardingTokenServer.Start(_ => default, TimeSpan.FromSeconds(1), null, name));
+            ForwardingTokenServer.Start((_, _) => default, TimeSpan.FromSeconds(1), null, name));
         Assert.Equal(5, squat.NativeErrorCode);
     }
 
@@ -154,7 +155,7 @@ public sealed class ForwardingTokenServerTests
     {
         RequireWindows();
         var logged = new List<string>();
-        using var server = ForwardingTokenServer.Start(async cancellation =>
+        using var server = ForwardingTokenServer.Start(async (_, cancellation) =>
         {
             switch (failure)
             {
@@ -185,7 +186,7 @@ public sealed class ForwardingTokenServerTests
     {
         RequireWindows();
         var calls = 0;
-        using var server = ForwardingTokenServer.Start(_ =>
+        using var server = ForwardingTokenServer.Start((_, _) =>
         {
             Interlocked.Increment(ref calls);
             return ValueTask.FromResult(new ForwardingToken(Token, DateTimeOffset.UtcNow.AddHours(1)));
@@ -203,7 +204,7 @@ public sealed class ForwardingTokenServerTests
         RequireWindows();
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var server = ForwardingTokenServer.Start(async cancellation =>
+        var server = ForwardingTokenServer.Start(async (_, cancellation) =>
         {
             started.TrySetResult();
             try

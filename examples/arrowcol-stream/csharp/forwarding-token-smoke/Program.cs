@@ -14,8 +14,9 @@ using Microsoft.Extensions.Logging;
 
 // End-to-end smoke for WindowsLocalRuntime.ForwardingTokenProvider with the packaged Windows runtime. A token gate,
 // standing in for an authenticating front end such as MISE, admits only the current bearer token to a downstream
-// collector. Batches stay buffered while the provider fails or returns a wrong token, are delivered once it returns
-// the right one, and keep flowing as the token rotates: after a rejection and ahead of expiry.
+// collector. Batches stay buffered while the provider fails, returns a wrong token or the identity is refused, are
+// delivered once that recovers, and keep flowing as the token rotates: after a rejection (including one only a
+// cache-bypassing forced refresh resolves) and ahead of expiry.
 const string CpuId = "sqlserver_dmv_v2.sqlserver_cpu_utilization";
 const string GateUrl = "http://127.0.0.1:42400";
 var clock = Stopwatch.StartNew();
@@ -65,9 +66,9 @@ try
         Log($"provider failing: {provider.Calls} calls, nothing sent, rows stay buffered");
 
         provider.Set(Track("wrong"));
-        await WaitAsync("the wrong token to be rejected after a forced refresh", () => gate.Rejected >= 2 && Forced() >= 1);
+        await WaitAsync("the wrong token to be rejected after a forced refresh", () => gate.Rejected >= 2 && provider.ForcedCalls >= 1);
         Require(DownstreamRows() == 0, "rows were delivered with a wrong token");
-        Log($"wrong token: {gate.Rejected} rejections, {Forced()} forced refreshes, rows stay buffered");
+        Log($"wrong token: {gate.Rejected} rejections, {provider.ForcedCalls} forced refreshes, rows stay buffered");
 
         provider.Set(tokenA);
         await DownstreamRowsAsync(expected);
@@ -76,11 +77,11 @@ try
         var tokenB = Track("b");
         gate.Expected = tokenB;
         provider.Set(tokenB, TimeSpan.FromSeconds(40));
-        var (rejected, forced) = (gate.Rejected, Forced());
+        var (rejected, forced) = (gate.Rejected, provider.ForcedCalls);
         await WriteAsync(runtime, 7);
         await DownstreamRowsAsync(expected);
-        Require(gate.Rejected == rejected + 1 && Forced() == forced + 1,
-            $"expected one rejection and one forced refresh, saw {gate.Rejected - rejected} and {Forced() - forced}");
+        Require(gate.Rejected == rejected + 1 && provider.ForcedCalls == forced + 1,
+            $"expected one rejection and one forced refresh, saw {gate.Rejected - rejected} and {provider.ForcedCalls - forced}");
         Log("rotation after rejection: one 401, one forced refresh, then delivered");
 
         // B lives 40s, so the collector replaces it 20s after issue without waiting for a rejection.
@@ -89,19 +90,45 @@ try
         var tokenC = Track("c");
         gate.Expected = tokenC;
         provider.Set(tokenC);
-        (rejected, forced) = (gate.Rejected, Forced());
+        (rejected, forced) = (gate.Rejected, provider.ForcedCalls);
         var calls = provider.Calls;
         await WriteAsync(runtime, 5);
         await DownstreamRowsAsync(expected);
-        Require(gate.Rejected == rejected && Forced() == forced && provider.Calls > calls,
+        Require(gate.Rejected == rejected && provider.ForcedCalls == forced && provider.Calls > calls,
             "the token was not refreshed ahead of expiry");
         Log("rotation ahead of expiry: refreshed with no rejection");
+
+        // The downstream now wants D while the provider's cache still returns C, as MSAL does until its own refresh:
+        // only the forced refresh after the 401, which bypasses the cache, obtains D.
+        var tokenD = Track("d");
+        gate.Expected = tokenD;
+        provider.Set(tokenC, refresh: tokenD);
+        (rejected, forced) = (gate.Rejected, provider.ForcedCalls);
+        await WriteAsync(runtime, 4);
+        await DownstreamRowsAsync(expected);
+        Require(gate.Rejected == rejected + 1 && provider.ForcedCalls == forced + 1,
+            $"expected one 401 resolved by one forced refresh, saw {gate.Rejected - rejected} and {provider.ForcedCalls - forced}");
+        Log("401 resolved by a force-refreshed token that bypassed the provider's cache");
+
+        // The downstream refuses the identity (403): rows stay buffered without forcing refreshes until it is authorized.
+        provider.Set(tokenD);
+        gate.Deny = true;
+        (var denied, forced) = (gate.Denied, provider.ForcedCalls);
+        await WriteAsync(runtime, 6);
+        await WaitAsync("the refused identity to be retried", () => gate.Denied >= denied + 2);
+        Require(DownstreamRows() == expected - 6, "rows were delivered while the identity was refused");
+        Require(provider.ForcedCalls == forced, "a 403 forced a token refresh");
+        Log($"403: {gate.Denied - denied} refusals retried by durable_buffer, rows stay buffered");
+        gate.Deny = false;
+        await DownstreamRowsAsync(expected);
+        Log("403 resolved: the buffered rows were delivered once the identity was authorized");
 
         await runtime.StopAsync();
         await runtime.Completion;
         calls = provider.Calls;
         await Task.Delay(TimeSpan.FromSeconds(1));
         Require(provider.Calls == calls, "the provider was called after StopAsync");
+        Require(Forced() == provider.ForcedCalls, $"the SDK logged {Forced()} forced refreshes, the provider saw {provider.ForcedCalls}");
         Log("collector drained and stopped; the token pipe is closed");
     }
     finally
@@ -427,46 +454,56 @@ async Task WaitReadyAsync(string what, Func<Task<bool>> probe)
     }
 }
 
-/// <summary>Stands in for SCM's MSAL callback: returns the current token, or throws while none is configured.</summary>
+/// <summary>
+/// Stands in for SCM's MSAL callback: returns its cached token, or <c>refresh</c> when the collector forces a refresh
+/// (as <c>WithForceRefresh(true)</c> bypasses MSAL's cache), and throws while no token is configured.
+/// </summary>
 sealed class TokenProvider
 {
     private readonly object sync = new();
     private string? token;
+    private string? refreshed;
     private TimeSpan lifetime = TimeSpan.FromHours(1);
     private DateTimeOffset lastIssued;
     private int calls;
+    private int forcedCalls;
 
     public int Calls => Volatile.Read(ref calls);
+    public int ForcedCalls => Volatile.Read(ref forcedCalls);
 
     public DateTimeOffset LastIssued
     {
         get { lock (sync) return lastIssued; }
     }
 
-    public void Set(string? value, TimeSpan? valid = null)
+    public void Set(string? value, TimeSpan? valid = null, string? refresh = null)
     {
         lock (sync)
         {
             token = value;
+            refreshed = refresh;
             lifetime = valid ?? TimeSpan.FromHours(1);
         }
     }
 
-    public ValueTask<ForwardingToken> ProvideAsync(CancellationToken cancellationToken)
+    public ValueTask<ForwardingToken> ProvideAsync(ForwardingTokenRequest request, CancellationToken cancellationToken)
     {
         Interlocked.Increment(ref calls);
+        if (request.ForceRefresh) Interlocked.Increment(ref forcedCalls);
         lock (sync)
         {
-            if (token is null) throw new InvalidOperationException("the token authority is unavailable");
+            var issued = request.ForceRefresh && refreshed is not null ? refreshed : token;
+            if (issued is null) throw new InvalidOperationException("the token authority is unavailable");
             lastIssued = DateTimeOffset.UtcNow;
-            return ValueTask.FromResult(new ForwardingToken(token, lastIssued + lifetime));
+            return ValueTask.FromResult(new ForwardingToken(issued, lastIssued + lifetime));
         }
     }
 }
 
 /// <summary>
-/// A gRPC reverse proxy that forwards only requests carrying <c>Bearer &lt;Expected&gt;</c>. A missing token gets a
-/// gRPC UNAUTHENTICATED status and a wrong one an HTTP 401, as an HTTP authentication front end answers.
+/// A gRPC reverse proxy that forwards only requests carrying <c>Bearer &lt;Expected&gt;</c>, as an HTTP authentication
+/// front end does: a missing token gets a gRPC UNAUTHENTICATED status, a wrong one an HTTP 401, and a valid one an
+/// HTTP 403 while <see cref="Deny"/> refuses the identity.
 /// </summary>
 sealed class TokenGate
 {
@@ -474,13 +511,23 @@ sealed class TokenGate
     private int accepted;
     private int rejected;
     private int missing;
+    private int denied;
     private volatile string expected = "";
+    private volatile bool deny;
 
     public string Expected
     {
         get => expected;
         set => expected = value;
     }
+
+    public bool Deny
+    {
+        get => deny;
+        set => deny = value;
+    }
+
+    public int Denied => Volatile.Read(ref denied);
 
     public int Accepted => Volatile.Read(ref accepted);
     public int Rejected => Volatile.Read(ref rejected);
@@ -504,6 +551,12 @@ sealed class TokenGate
             Interlocked.Increment(ref rejected);
             context.Response.StatusCode = StatusCodes.Status401Unauthorized;
             context.Response.Headers.WWWAuthenticate = "Bearer";
+            return;
+        }
+        if (deny)
+        {
+            Interlocked.Increment(ref denied);
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
             return;
         }
         Interlocked.Increment(ref accepted);

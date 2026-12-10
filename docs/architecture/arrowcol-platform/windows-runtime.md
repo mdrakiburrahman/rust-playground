@@ -134,9 +134,11 @@ command line.
 await using var runtime = await WindowsLocalRuntime.StartAsync(new(root)
 {
     CollectorConfigPath = @"C:\...\collector.yaml",
-    ForwardingTokenProvider = async cancellationToken =>
+    ForwardingTokenProvider = async (request, cancellationToken) =>
     {
-        var result = await msal.AcquireTokenForClient([$"{resource}/.default"]).ExecuteAsync(cancellationToken);
+        var result = await msal.AcquireTokenForClient([$"{resource}/.default"])
+            .WithForceRefresh(request.ForceRefresh)
+            .ExecuteAsync(cancellationToken);
         return new ForwardingToken(result.AccessToken, result.ExpiresOn);
     },
 });
@@ -154,13 +156,13 @@ await using var runtime = await WindowsLocalRuntime.StartAsync(new(root)
 
 | Concern | Contract |
 | --- | --- |
-| Options | `ForwardingTokenProvider` (`Func<CancellationToken, ValueTask<ForwardingToken>>`, where `ForwardingToken(string Token, DateTimeOffset ExpiresOn)` never prints its token) and `ForwardingTokenTimeout` (default 20s, cancels each call; keep it below the collector's 30s wait). |
+| Options | `ForwardingTokenProvider` (`Func<ForwardingTokenRequest, CancellationToken, ValueTask<ForwardingToken>>`, where `ForwardingTokenRequest(bool ForceRefresh)` and `ForwardingToken(string Token, DateTimeOffset ExpiresOn)`, which never prints its token) and `ForwardingTokenTimeout` (default 20s, cancels each call; keep it below the collector's 30s wait). |
 | Start checks | The provider requires `CollectorConfigPath` (`ArgumentException`). `StartAsync` throws `InvalidDataException` if the config has an uncommented `source: sdk_pipe` without a provider, or a provider without one. |
 | Exporter `auth` | Only `{ type: bearer, source: sdk_pipe }`; unknown keys are rejected. Requires `https`, or `http` to a loopback IP literal for local tests. `sdk_pipe` is Windows-only. Without `auth` nothing changes and no `authorization` header is sent. |
 | Header | `authorization: Bearer <token>` on every forwarding RPC, DDL replay and each DoPut, through a client interceptor. |
-| Refresh | Each exporter instance (one per core) caches its token until 5 minutes before `ExpiresOn`, or half the remaining lifetime when that is shorter. A failed refresh in that window keeps the unexpired token. On `UNAUTHENTICATED` (a gRPC status or an HTTP 401 from a front end) it forces one refresh and retries that RPC once. |
-| Failures | No token (provider threw or timed out, pipe unavailable) or a second `UNAUTHENTICATED` is a **transient** NACK: `durable_buffer` keeps the batch and retries it with its backoff; nothing is sent without a token. `PERMISSION_DENIED` stays permanent, as without `auth`. Warnings use class `token_provider_failed`, `token_provider_timeout`, `token_unavailable`, `token_timeout`, `token_invalid`, `token_request_rejected`, `token_source_stopping` or `token_invalid_response`, or `rpc` with `grpc_code=Unauthenticated`. |
-| Provider calls | Once per collector request: first use, refresh ahead of expiry, and a forced refresh after a rejection (logged as `requested a new forwarding token`). The callback gets no force flag, so return the credential library's current token; MSAL renews it before expiry. Provider exceptions are logged by type only. |
+| Refresh | Each exporter instance (one per core) caches its token until 5 minutes before `ExpiresOn`, or half the remaining lifetime when that is shorter. A failed refresh in that window keeps the unexpired token. On `UNAUTHENTICATED` (a gRPC status or an HTTP 401 from a front end) it forces one refresh and retries that RPC once; `PERMISSION_DENIED` forces no refresh. |
+| Failures | No token (provider threw or timed out, pipe unavailable), a second `UNAUTHENTICATED`, or `PERMISSION_DENIED` (a gRPC status or an HTTP 403, such as a missing role assignment) is a **transient** NACK: `durable_buffer` keeps the batch and retries it with its backoff; nothing is sent without a token. Without `auth` both codes stay permanent. Warnings use class `token_provider_failed`, `token_provider_timeout`, `token_unavailable`, `token_timeout`, `token_invalid`, `token_request_rejected`, `token_source_stopping` or `token_invalid_response`, or `rpc` with `grpc_code=Unauthenticated` or `PermissionDenied`. |
+| Provider calls | Once per collector request: first use and refresh ahead of expiry with `ForceRefresh: false`, and after a rejection with `ForceRefresh: true` (also logged as `requested a new forwarding token`), when the provider must bypass its cache, for example with MSAL's `WithForceRefresh(true)`. Provider exceptions are logged by type only. |
 | Lifetime | The pipe exists from just before the collector starts until `StopAsync` (after the collector drains, so drain can still authenticate) or `DisposeAsync`; a failed start closes it. Pending calls are cancelled. |
 
 | Security property | Mechanism |
@@ -179,6 +181,7 @@ Pipe protocol (one request per connection, little-endian, length-prefixed):
 
 [`forwarding-token-smoke`](../../../examples/arrowcol-stream/csharp/forwarding-token-smoke/Program.cs)
 proves this with the packaged runtime: a token gate in front of a downstream
-collector rejects missing and wrong tokens, batches stay buffered until the
-provider returns the right token, and rotation works after a rejection and
-ahead of expiry.
+collector rejects missing and wrong tokens and can refuse the identity (403).
+Batches stay buffered until the provider returns the right token or the
+identity is authorized. Rotation works after a rejection, including a 401 that
+only a cache-bypassing `ForceRefresh` token resolves, and ahead of expiry.

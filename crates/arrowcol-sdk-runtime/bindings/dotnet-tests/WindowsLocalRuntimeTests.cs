@@ -182,7 +182,7 @@ public sealed class WindowsLocalRuntimeTests
         Assert.SkipUnless(OperatingSystem.IsWindows(), "The local runtime is Windows-only");
         var options = new WindowsLocalRuntimeOptions(Path.Combine(Path.GetTempPath(), $"arrowcol-unused-{Guid.NewGuid():N}"))
         {
-            ForwardingTokenProvider = _ => ValueTask.FromResult(new ForwardingToken("t", DateTimeOffset.UtcNow.AddHours(1))),
+            ForwardingTokenProvider = (_, _) => ValueTask.FromResult(new ForwardingToken("t", DateTimeOffset.UtcNow.AddHours(1))),
         };
         var error = await Assert.ThrowsAsync<ArgumentException>(() => WindowsLocalRuntime.StartAsync(options, TestContext.Current.CancellationToken));
         Assert.Contains("CollectorConfigPath", error.Message, StringComparison.Ordinal);

@@ -311,9 +311,9 @@ impl ArrowFlightExporter {
     async fn forward(&mut self, client: &mut ForwardClient, pdata: &OtapPdata) -> Result<(), ForwardFailure> {
         let result = self.forward_records(client, pdata).await;
         match result {
-            // A token the downstream still rejects after one forced refresh may be accepted once the provider
-            // recovers, so the batch stays buffered instead of being refused.
-            Err(mut failure) if self.auth.is_some() && failure.code == Some(Code::Unauthenticated) => {
+            // With `auth`, a token still rejected after one forced refresh, or an identity not yet authorized, may be
+            // accepted once the provider or the downstream's role assignment recovers, so the batch stays buffered.
+            Err(mut failure) if self.auth.is_some() && failure.code.is_some_and(is_auth_rejection) => {
                 failure.failure = ExportFailure::Transient(failure.failure.to_string());
                 Err(failure)
             }
@@ -446,11 +446,11 @@ impl ArrowFlightExporter {
         let completion = match decode_ddl_completion_metadata(response.metadata()) {
             Ok(completion) => completion,
             Err(error) => {
-                // An authenticating proxy answers HTTP 401 without gRPC headers; its status surfaces only from the
-                // body, and must reach the forced token refresh.
+                // An authenticating proxy answers HTTP 401 or 403 without gRPC headers; its status surfaces only from
+                // the body, and a 401 must reach the forced token refresh.
                 if self.auth.is_some()
                     && let Err(status) = response.into_inner().message().await
-                    && status.code() == Code::Unauthenticated
+                    && is_auth_rejection(status.code())
                 {
                     return Err(status_failure(status));
                 }
@@ -557,6 +557,11 @@ fn insert_ingest_metadata<T>(
         request.metadata_mut().insert(key, value);
     }
     Ok(())
+}
+
+/// A downstream refusal of the credential (401) or of its identity (403), which `auth` keeps transient.
+const fn is_auth_rejection(code: Code) -> bool {
+    matches!(code, Code::Unauthenticated | Code::PermissionDenied)
 }
 
 fn status_failure(status: Status) -> ForwardFailure {
@@ -678,12 +683,14 @@ mod tests {
     }
 
     /// Stands in for an authenticating front end such as MISE: admits only `Bearer <expected>` (anything when
-    /// `expected` is unset) and records every presented `authorization` value.
+    /// `expected` is unset), refuses every caller's identity while `deny` is set, and records every presented
+    /// `authorization` value.
     #[derive(Clone, Default)]
     struct TokenGate {
         expected: Arc<Mutex<Option<String>>>,
+        deny: Arc<std::sync::atomic::AtomicBool>,
         seen: Arc<Mutex<Vec<Option<String>>>>,
-        /// Reject as an HTTP proxy does (401 without gRPC headers) instead of with a gRPC status.
+        /// Reject as an HTTP proxy does (401 or 403 without gRPC headers) instead of with a gRPC status.
         http_401: bool,
     }
 
@@ -699,6 +706,10 @@ mod tests {
 
         fn expect(&self, token: &str) {
             *self.expected.lock().expect("gate lock") = Some(format!("Bearer {token}"));
+        }
+
+        fn deny(&self, deny: bool) {
+            self.deny.store(deny, std::sync::atomic::Ordering::SeqCst);
         }
 
         fn seen(&self) -> Vec<Option<String>> {
@@ -742,18 +753,25 @@ mod tests {
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned);
             let expected = self.gate.expected.lock().expect("gate lock").clone();
-            let admitted = expected.is_none() || presented == expected;
+            let denied = self.gate.deny.load(std::sync::atomic::Ordering::SeqCst);
+            let admitted = !denied && (expected.is_none() || presented == expected);
             self.gate.seen.lock().expect("gate lock").push(presented);
             if admitted {
                 let response = self.inner.call(request);
                 return Box::pin(async move { response.await.map(|response| response.map(tonic::body::Body::new)) });
             }
-            let response = if self.gate.http_401 {
-                let mut response = tonic::codegen::http::Response::new(tonic::body::Body::empty());
-                *response.status_mut() = tonic::codegen::http::StatusCode::UNAUTHORIZED;
-                response
-            } else {
-                Status::unauthenticated("bearer token rejected").into_http()
+            let response = match (self.gate.http_401, denied) {
+                (true, denied) => {
+                    let mut response = tonic::codegen::http::Response::new(tonic::body::Body::empty());
+                    *response.status_mut() = if denied {
+                        tonic::codegen::http::StatusCode::FORBIDDEN
+                    } else {
+                        tonic::codegen::http::StatusCode::UNAUTHORIZED
+                    };
+                    response
+                }
+                (false, true) => Status::permission_denied("identity not authorized").into_http(),
+                (false, false) => Status::unauthenticated("bearer token rejected").into_http(),
             };
             Box::pin(async move { Ok(response) })
         }
@@ -1462,6 +1480,69 @@ mod tests {
             lines.iter().all(|line| !line.contains("tok-")),
             "tokens must never be logged: {lines:?}"
         );
+        Ok(())
+    }
+
+    /// Scenario: the downstream refuses the caller's identity (PERMISSION_DENIED, or HTTP 403 from a front end) on DDL
+    /// replay and on DoPut, then admits it, for exporters with and without `auth`.
+    /// Guarantees: with `auth` the refusal is transient and forces no token refresh, so durable_buffer retries the
+    /// batch until it is delivered; without `auth` it stays permanent as before.
+    #[tokio::test]
+    async fn permission_denied_is_transient_only_with_auth() -> Result<()> {
+        for http in [false, true] {
+            let (table, schema) = upstream_table(&format!(
+                "CREATE TABLE chain.forbidden{}.events (id BIGINT NOT NULL, body STRING) USING DELTA",
+                u8::from(http)
+            ))
+            .await?;
+            let gate = TokenGate::expecting("tok-allowed-3a5c", http);
+            gate.deny(true);
+            let downstream = serve_downstream(true, None, gate.clone()).await?;
+            let source = Arc::new(ScriptedSource::new([Ok(("tok-allowed-3a5c", in_one_hour()))]));
+            let (mut exporter, mut client) = authenticated_exporter(&downstream.endpoint, &source)?;
+            for ids in [vec![1], vec![2, 3]] {
+                // The first batch is refused on DDL replay, the second on DoPut once replay is cached.
+                let failure = exporter
+                    .forward(&mut client, &pdata(&table, &schema, ids.clone())?)
+                    .await
+                    .expect_err("an unauthorized identity is refused");
+                assert_eq!(failure.code, Some(Code::PermissionDenied), "http={http}");
+                assert!(!failure.failure.permanent(), "{failure}");
+                gate.deny(false);
+                exporter
+                    .forward(&mut client, &pdata(&table, &schema, ids)?)
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                gate.deny(true);
+            }
+            assert_eq!(delivered_rows(&downstream), 3);
+            assert_eq!(
+                source.requests(),
+                [false],
+                "a refused identity does not force a token refresh"
+            );
+
+            let open = TokenGate {
+                http_401: http,
+                ..TokenGate::default()
+            };
+            let plain_downstream = serve_downstream(true, None, open.clone()).await?;
+            let (mut plain, mut plain_client) = self::exporter(&plain_downstream.endpoint)?;
+            plain
+                .forward(&mut plain_client, &pdata(&table, &schema, vec![4])?)
+                .await
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            open.deny(true);
+            let failure = plain
+                .forward(&mut plain_client, &pdata(&table, &schema, vec![5])?)
+                .await
+                .expect_err("refused");
+            assert_eq!(failure.code, Some(Code::PermissionDenied), "http={http}");
+            assert!(
+                failure.failure.permanent(),
+                "without auth a refusal stays permanent: {failure}"
+            );
+        }
         Ok(())
     }
 

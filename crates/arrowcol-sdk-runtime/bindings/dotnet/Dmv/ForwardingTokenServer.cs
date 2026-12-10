@@ -24,10 +24,17 @@ public sealed record ForwardingToken(string Token, DateTimeOffset ExpiresOn)
     public override string ToString() => $"ForwardingToken {{ ExpiresOn = {ExpiresOn:O} }}";
 }
 
+/// <summary>One collector request for a <see cref="ForwardingToken"/>.</summary>
+/// <param name="ForceRefresh">
+/// The downstream rejected the collector's current token: bypass any token cache, for example with MSAL's
+/// <c>WithForceRefresh(true)</c>. False for first use and for refreshes ahead of expiry.
+/// </param>
+public sealed record ForwardingTokenRequest(bool ForceRefresh);
+
 /// <summary>
 /// Serves <see cref="WindowsLocalRuntimeOptions.ForwardingTokenProvider"/> to the launched collector, and only to it,
 /// over a per-run named pipe: a protected DACL for the current user, first-instance creation, remote clients rejected
-/// and every client's process ID checked. Each request invokes the provider once; tokens are never logged or stored.
+/// and every client's process ID checked. Each request invokes the provider once with its force-refresh flag; tokens are never logged or stored.
 /// </summary>
 /// <remarks>
 /// One request per connection, little-endian and length-prefixed. Request: <c>u32 3</c>, <c>u8 version 1</c>,
@@ -53,7 +60,7 @@ internal sealed class ForwardingTokenServer : IDisposable
     /// <summary>Bound for a client to be authorized, send its request and receive its response.</summary>
     internal static readonly TimeSpan ClientDeadline = TimeSpan.FromSeconds(10);
 
-    private readonly Func<CancellationToken, ValueTask<ForwardingToken>> provider;
+    private readonly Func<ForwardingTokenRequest, CancellationToken, ValueTask<ForwardingToken>> provider;
     private readonly TimeSpan timeout;
     private readonly Action<string>? log;
     private readonly CancellationTokenSource stop = new();
@@ -66,7 +73,7 @@ internal sealed class ForwardingTokenServer : IDisposable
 
     [SupportedOSPlatform("windows")]
     private ForwardingTokenServer(
-        Func<CancellationToken, ValueTask<ForwardingToken>> provider, TimeSpan timeout, Action<string>? log, string name)
+        Func<ForwardingTokenRequest, CancellationToken, ValueTask<ForwardingToken>> provider, TimeSpan timeout, Action<string>? log, string name)
     {
         this.provider = provider;
         this.timeout = timeout;
@@ -81,7 +88,7 @@ internal sealed class ForwardingTokenServer : IDisposable
     /// <exception cref="Win32Exception">The pipe could not be created, for example because the name exists.</exception>
     [SupportedOSPlatform("windows")]
     public static ForwardingTokenServer Start(
-        Func<CancellationToken, ValueTask<ForwardingToken>> provider, TimeSpan timeout, Action<string>? log, string? name = null) =>
+        Func<ForwardingTokenRequest, CancellationToken, ValueTask<ForwardingToken>> provider, TimeSpan timeout, Action<string>? log, string? name = null) =>
         new(provider, timeout, log, name ?? NamePrefix + Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant());
 
     /// <summary>
@@ -204,7 +211,7 @@ internal sealed class ForwardingTokenServer : IDisposable
         {
             if ((flags & ForceRefresh) != 0)
                 log?.Invoke("ArrowCol collector requested a new forwarding token because the downstream rejected the previous one");
-            response = await InvokeProviderAsync(stopping).ConfigureAwait(false);
+            response = await InvokeProviderAsync(new ForwardingTokenRequest((flags & ForceRefresh) != 0), stopping).ConfigureAwait(false);
         }
         try
         {
@@ -232,7 +239,7 @@ internal sealed class ForwardingTokenServer : IDisposable
         return body;
     }
 
-    private async Task<byte[]> InvokeProviderAsync(CancellationToken stopping)
+    private async Task<byte[]> InvokeProviderAsync(ForwardingTokenRequest request, CancellationToken stopping)
     {
         using var bounded = CancellationTokenSource.CreateLinkedTokenSource(stopping);
         bounded.CancelAfter(timeout);
@@ -240,7 +247,7 @@ internal sealed class ForwardingTokenServer : IDisposable
         try
         {
             // WaitAsync also bounds a provider that ignores its cancellation token.
-            token = await provider(bounded.Token).AsTask().WaitAsync(bounded.Token).ConfigureAwait(false);
+            token = await provider(request, bounded.Token).AsTask().WaitAsync(bounded.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (stopping.IsCancellationRequested)
         {
