@@ -1284,10 +1284,18 @@ mod tests {
         validate_exporter_config(&legacy).expect("legacy configs are unchanged");
 
         let auth = serde_json::json!({"type": "bearer", "source": "sdk_pipe"});
-        let secured = serde_json::json!({"endpoint": "https://gateway.example", "auth": auth});
-        let parsed: FlightExporterConfig = serde_json::from_value(secured.clone()).expect("auth");
-        assert_eq!(parsed.auth, Some(BEARER_SDK_PIPE));
-        assert_eq!(validate_exporter_config(&secured).is_ok(), cfg!(windows));
+        let secured: FlightExporterConfig =
+            serde_json::from_value(serde_json::json!({"endpoint": "https://gateway.example", "auth": auth}))
+                .expect("auth");
+        assert_eq!(secured.auth, Some(BEARER_SDK_PIPE));
+        // A stub TLS config keeps the https check independent of the trust-store variables a host may set.
+        secured
+            .build_endpoint(|| Ok(ClientTlsConfig::new()))
+            .expect("https carries a token");
+
+        let loopback = serde_json::json!({"endpoint": "http://127.0.0.1:42400", "auth": auth});
+        assert_eq!(validate_exporter_config(&loopback).is_ok(), cfg!(windows));
+        let parsed: FlightExporterConfig = serde_json::from_value(loopback).expect("loopback");
         let error = ArrowFlightExporter::new(&parsed)
             .err()
             .expect("no SDK pipe in a unit test");
@@ -1306,8 +1314,6 @@ mod tests {
         ] {
             assert!(validate_exporter_config(&invalid).is_err(), "{invalid}");
         }
-        let loopback = serde_json::json!({"endpoint": "http://127.0.0.1:42400", "auth": auth});
-        assert_eq!(validate_exporter_config(&loopback).is_ok(), cfg!(windows));
     }
 
     /// Scenario: forwarding with and without `auth` through a downstream that records `authorization` headers.
