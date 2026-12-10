@@ -42,8 +42,8 @@ npx --no-install nx run arrowcol-dataflow-rust:verify
 ```
 
 `config-check` validates the Docker-ready remote-catalog/routing-SQL configurations
-(`config.yaml`, `config.quiver.yaml`) and both memory-backed smoke
-configurations, and proves that a STANDARD-only processor
+(`config.yaml`, `config.quiver.yaml`), both memory-backed smoke
+configurations and the generic auth configuration, and proves that a STANDARD-only processor
 (`processor:batch` in `config.incompatible-otap.yaml`) is rejected by DFE
 wiring contracts when it would receive Arrowcol pluggable Arrow pdata.
 `smoke` starts the memory-backed best-effort (`config.smoke.yaml`) and
@@ -227,12 +227,13 @@ Predecessor replays are not part of the restarted process's backlog.
 - for `config.quiver.yaml`, a writable `/var/lib/arrowcol/quiver` that is a
   persistent volume reattached to the restarted container.
 
-The pinned `linux/amd64` runtime runs as UID/GID `10001`, keeps all four
+The pinned `linux/amd64` runtime runs as UID/GID `10001`, keeps all five
 embedded configs read-only, creates `/var/lib/arrowcol/quiver` writable by
 UID `10001`, and exposes production readiness on port `32011`. Select the
 durable topology with
 `--config /etc/arrowcol-dataflow-rust/config.quiver.yaml`.
-`image-smoke` validates every embedded YAML/capability graph, starts the
+`image-smoke` validates every embedded YAML/capability graph, including
+`config.auth-smoke.yaml` without contacting a validator, starts the
 best-effort and durable memory topologies without credentials, and checks
 readiness, the honest capability documents, and the Quiver WAL in the
 default path. `publish` is clean-worktree guarded and writes its exact tag

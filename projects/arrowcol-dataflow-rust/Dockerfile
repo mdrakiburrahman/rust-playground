@@ -83,6 +83,7 @@ COPY --chmod=0444 projects/arrowcol-dataflow-rust/config.yaml /etc/arrowcol-data
 COPY --chmod=0444 projects/arrowcol-dataflow-rust/config.smoke.yaml /etc/arrowcol-dataflow-rust/config.smoke.yaml
 COPY --chmod=0444 projects/arrowcol-dataflow-rust/config.quiver.yaml /etc/arrowcol-dataflow-rust/config.quiver.yaml
 COPY --chmod=0444 projects/arrowcol-dataflow-rust/config.smoke-quiver.yaml /etc/arrowcol-dataflow-rust/config.smoke-quiver.yaml
+COPY --chmod=0444 projects/arrowcol-dataflow-rust/config.auth-smoke.yaml /etc/arrowcol-dataflow-rust/config.auth-smoke.yaml
 USER 10001:10001
 ENV AZURE_CONFIG_DIR=/var/lib/arrowcol-azure
 # Inject ARROWCOL_DELTA_ROOT and ARROWCOL_RESET_GENERATION at runtime; never bake an epoch.

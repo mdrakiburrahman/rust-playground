@@ -16,7 +16,7 @@ export interface BenchmarkOptions {
   finalCompaction?: boolean;
   /** Persist every batch to Quiver on local disk before publishing it to Delta. */
   quiver: boolean;
-  /** SIGKILL and restart both collectors this long after generation starts (requires quiver). */
+  /** Minimum delay after persistence starts before SIGKILL with outstanding Quiver work. */
   crashAfterSeconds?: number;
   stressPlan?: string;
   stressConfiguration?: StressPlan;

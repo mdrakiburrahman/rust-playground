@@ -55,7 +55,7 @@ arrow-ipc = {{ version = \"=59.3.2\", default-features = false }}\n\
 arrow-schema = \"=59.3.2\"\n\
 futures = \"=0.3.34\"\n\
 prost = \"0.14\"\n\
-serde = {{ version = \"=1.0.229\", features = [\"derive\"] }}\n\
+serde = {{ version = \"=1.0.230\", features = [\"derive\"] }}\n\
 serde_json = \"=1.0.154\"\n\
 thiserror = \"=2.0.21\"\n\
 tonic = {{ version = \"=0.14.6\", features = [\"transport\"] }}\n\
