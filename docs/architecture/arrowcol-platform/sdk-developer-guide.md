@@ -110,7 +110,7 @@ and the catalog's `dmvcollector` section, pinned by commit and SHA-256; see the
 | `DmvWriter.CollectAsync(connection, dataset, options)` | Runs the dataset's projection and streams it. A view the engine does not expose writes nothing, columns it lacks are null, and an `Optional` dataset that fails with a SQL error is skipped. |
 | `DmvWriter.WriteAsync(reader, dataset, options)` | Streams any `DbDataReader` into the dataset's contract. Columns match by name, case-insensitively and then ignoring underscores. `customer_id` and `Constants` are filled in, and `sample_time_utc` defaults to the read time. Both methods throw `InvalidOperationException` for a dataset without `customer_id STRING NOT NULL`. |
 | `DmvWriteOptions(endpoint, customerId)` | Batches of at most 1024 rows or 8 MiB. Each batch gets 3 attempts on a fresh stream. `Continuous` (the default) drops a batch that still fails and continues; otherwise the write throws. `Watermarks` keep incremental sources moving. |
-| `WindowsLocalRuntime.StartAsync(new(root) { Catalog = catalog })` | Starts and owns the packaged catalog and collector, then serves `Endpoint`, `Catalog` and `DeltaRoot`. `CollectorConfigPath` runs a [caller collector config](windows-runtime.md#caller-collector-config) instead of the packaged Flight-to-Delta one. |
+| `WindowsLocalRuntime.StartAsync(new(root) { Catalog = catalog })` | Starts and owns the packaged catalog and collector, then serves `Endpoint`, `Catalog` and `DeltaRoot`. `CollectorConfigPath` runs a [caller collector config](windows-runtime.md#caller-collector-config) instead of the packaged Flight-to-Delta one. `ForwardingTokenProvider` supplies bearer tokens to its `exporter:arrow_flight` over a private pipe ([authenticated forwarding](windows-runtime.md#authenticated-forwarding)). |
 
 ```csharp
 var catalog = DmvCatalog.LoadPackaged()
@@ -154,6 +154,9 @@ checks the Windows runtime from cold start: tamper rejection, single ownership,
 writes, drain, Delta row counts, crash cleanup and warm restart. Publish it for
 `win-x64` and run it on Windows. Set `ARROWCOL_SMOKE_SQLSERVER` to also
 describe and collect live views.
+[`forwarding-token-smoke`](../../../examples/arrowcol-stream/csharp/forwarding-token-smoke/Program.cs)
+runs the same way and checks `ForwardingTokenProvider` end to end through a
+token-checking downstream on ports 42310-42312, 42400 and 9817.
 
 ## Minimal application APIs
 

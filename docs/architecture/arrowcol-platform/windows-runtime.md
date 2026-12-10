@@ -122,3 +122,63 @@ groups:
           - from: durable
             to: forward
 ```
+
+### Authenticated forwarding
+
+Set `ForwardingTokenProvider` when the downstream requires an Entra (or other)
+bearer token. The caller keeps the identity; the SDK asks it for a token whenever
+the collector needs one. No token is written to disk, logged or passed on a
+command line.
+
+```csharp
+await using var runtime = await WindowsLocalRuntime.StartAsync(new(root)
+{
+    CollectorConfigPath = @"C:\...\collector.yaml",
+    ForwardingTokenProvider = async cancellationToken =>
+    {
+        var result = await msal.AcquireTokenForClient([$"{resource}/.default"]).ExecuteAsync(cancellationToken);
+        return new ForwardingToken(result.AccessToken, result.ExpiresOn);
+    },
+});
+```
+
+```yaml
+          forward:
+            type: exporter:arrow_flight
+            config:
+              endpoint: 'https://router.example:443'
+              auth:
+                type: bearer
+                source: sdk_pipe
+```
+
+| Concern | Contract |
+| --- | --- |
+| Options | `ForwardingTokenProvider` (`Func<CancellationToken, ValueTask<ForwardingToken>>`, where `ForwardingToken(string Token, DateTimeOffset ExpiresOn)` never prints its token) and `ForwardingTokenTimeout` (default 20s, cancels each call; keep it below the collector's 30s wait). |
+| Start checks | The provider requires `CollectorConfigPath` (`ArgumentException`). `StartAsync` throws `InvalidDataException` if the config has an uncommented `source: sdk_pipe` without a provider, or a provider without one. |
+| Exporter `auth` | Only `{ type: bearer, source: sdk_pipe }`; unknown keys are rejected. Requires `https`, or `http` to a loopback IP literal for local tests. `sdk_pipe` is Windows-only. Without `auth` nothing changes and no `authorization` header is sent. |
+| Header | `authorization: Bearer <token>` on every forwarding RPC, DDL replay and each DoPut, through a client interceptor. |
+| Refresh | Each exporter instance (one per core) caches its token until 5 minutes before `ExpiresOn`, or half the remaining lifetime when that is shorter. A failed refresh in that window keeps the unexpired token. On `UNAUTHENTICATED` (a gRPC status or an HTTP 401 from a front end) it forces one refresh and retries that RPC once. |
+| Failures | No token (provider threw or timed out, pipe unavailable) or a second `UNAUTHENTICATED` is a **transient** NACK: `durable_buffer` keeps the batch and retries it with its backoff; nothing is sent without a token. `PERMISSION_DENIED` stays permanent, as without `auth`. Warnings use class `token_provider_failed`, `token_provider_timeout`, `token_unavailable`, `token_timeout`, `token_invalid`, `token_request_rejected`, `token_source_stopping` or `token_invalid_response`, or `rpc` with `grpc_code=Unauthenticated`. |
+| Provider calls | Once per collector request: first use, refresh ahead of expiry, and a forced refresh after a rejection (logged as `requested a new forwarding token`). The callback gets no force flag, so return the credential library's current token; MSAL renews it before expiry. Provider exceptions are logged by type only. |
+| Lifetime | The pipe exists from just before the collector starts until `StopAsync` (after the collector drains, so drain can still authenticate) or `DisposeAsync`; a failed start closes it. Pending calls are cancelled. |
+
+| Security property | Mechanism |
+| --- | --- |
+| Only the launched collector gets tokens | Each connection's `GetNamedPipeClientProcessId` must equal the collector's process ID while it runs; the SDK holds the process handle, so the ID cannot be reused. A connection that arrives before the ID is known waits up to 10s. Other processes are disconnected without a response. |
+| No other user or host can connect | Per-run name `\\.\pipe\arrowcol-token-<64 hex>` from a CSPRNG, passed only in the collector's `ARROWCOL_FORWARD_TOKEN_PIPE`. Protected DACL `O:<user>D:P(D;;GA;;;NU)(A;;GA;;;<user>)` and `PIPE_REJECT_REMOTE_CLIENTS`. The collector accepts only a local `\\.\pipe\arrowcol-token-` name. |
+| No squatting | `FILE_FLAG_FIRST_PIPE_INSTANCE` fails start if the name exists, and a listening instance is created before a connected one closes, so the name stays owned. The collector requests identification-level impersonation only. |
+| Tokens are not exposed | Tokens are never logged, persisted or included in exceptions or errors. Response buffers are zeroed after writing. The collector marks the header sensitive, redacts `Bearer` values and JWTs from NACK reasons, and token errors carry only a fixed kind. Same-user processes are inside this boundary; they can already read the service's memory. |
+
+Pipe protocol (one request per connection, little-endian, length-prefixed):
+
+| Frame | Fields |
+| --- | --- |
+| Request | `u32 3`, `u8 version 1`, `u8 kind 1` (get token), `u8 flags` (bit 0: force refresh) |
+| Response | `u32 length`, `u8 version 1`, `u8 status`: `0` OK, then `i64 expires-unix-ms`, `u32 token-length` and the ASCII token; `1` provider failed, `2` provider timeout, `3` invalid or expired token, `4` bad request, `5` shutting down |
+
+[`forwarding-token-smoke`](../../../examples/arrowcol-stream/csharp/forwarding-token-smoke/Program.cs)
+proves this with the packaged runtime: a token gate in front of a downstream
+collector rejects missing and wrong tokens, batches stay buffered until the
+provider returns the right token, and rotation works after a rejection and
+ahead of expiry.

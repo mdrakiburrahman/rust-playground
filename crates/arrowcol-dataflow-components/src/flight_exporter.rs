@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use arrow_array::RecordBatch;
 use arrow_flight::encode::FlightDataEncoderBuilder;
@@ -36,12 +36,17 @@ use otel_arrow_dfe_otap::pdata::OtapPdata;
 use prost::Message as _;
 use serde::Deserialize;
 use tonic::metadata::MetadataValue;
+use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::{Code, Request, Status};
 
 use crate::config::{config_error, parse_config};
 use crate::envelope::{ArrowcolBatchEnvelope, decode_record_set};
 use crate::exporter::{ExportFailure, complete_publication};
+use crate::forward_auth::{BearerAuth, BearerHeader, ForwardAuthConfig, TokenError, TokenSource};
+
+/// Forwarding client; its interceptor adds the bearer header when `auth` is configured.
+type ForwardClient = FlightServiceClient<InterceptedService<Channel, BearerHeader>>;
 
 /// DFE URN for forwarding Arrowcol batches to a downstream Arrow Flight collector.
 pub const ARROW_FLIGHT_EXPORTER_URN: &str = "urn:otel:exporter:arrow_flight";
@@ -65,6 +70,10 @@ pub struct FlightExporterConfig {
     /// Replay local DDL (legacy default), or only admit already-registered contracts from a shared authority.
     #[serde(default)]
     pub registration: ForwardRegistration,
+    /// Present a bearer token on every forwarding RPC. Requires `https`, or `http` to a loopback IP for local tests.
+    /// Unset forwards without credentials.
+    #[serde(default)]
+    pub auth: Option<ForwardAuthConfig>,
 }
 
 /// How the downstream collector obtains its contract.
@@ -94,6 +103,9 @@ impl FlightExporterConfig {
             .map_err(|error| format!("invalid arrow_flight exporter endpoint: {error}"))?
             .connect_timeout(self.timeout)
             .timeout(self.timeout);
+        if self.auth.is_some() {
+            crate::forward_auth::require_protected_endpoint(endpoint.uri())?;
+        }
         match endpoint.uri().scheme_str() {
             Some("http") => Ok(endpoint),
             Some("https") => endpoint
@@ -132,6 +144,8 @@ enum FailureOrigin {
     Rpc,
     /// Decided locally, such as a missing local catalog or an inconsistent acknowledgement.
     Local,
+    /// No bearer token was available for an exporter with `auth`; nothing was sent.
+    Token(TokenError),
 }
 
 impl FailureOrigin {
@@ -140,6 +154,7 @@ impl FailureOrigin {
             Self::Transport => "transport",
             Self::Rpc => "rpc",
             Self::Local => "local",
+            Self::Token(error) => error.label(),
         }
     }
 }
@@ -159,6 +174,15 @@ impl From<ExportFailure> for ForwardFailure {
             origin: FailureOrigin::Local,
             code: None,
         }
+    }
+}
+
+/// No token means nothing was sent; durable_buffer keeps the batch and retries it.
+fn token_failure(error: TokenError) -> ForwardFailure {
+    ForwardFailure {
+        failure: ExportFailure::Transient(error.to_string()),
+        origin: FailureOrigin::Token(error),
+        code: None,
     }
 }
 
@@ -238,21 +262,36 @@ pub struct ArrowFlightExporter {
     registration: ForwardRegistration,
     downstream_versions: HashMap<(TableIdentity, SchemaVersion), SchemaVersion>,
     warnings: FailureWarnings,
+    auth: Option<BearerAuth>,
+    header: BearerHeader,
 }
 
 impl ArrowFlightExporter {
     fn new(config: &FlightExporterConfig) -> Result<Self, String> {
-        Ok(Self::with_endpoint(config, config.endpoint()?))
+        let endpoint = config.endpoint()?;
+        let source = config
+            .auth
+            .map(|auth| crate::forward_auth::token_source(auth.source))
+            .transpose()?;
+        Ok(Self::with_endpoint(config, endpoint, source))
     }
 
-    fn with_endpoint(config: &FlightExporterConfig, endpoint: Endpoint) -> Self {
+    fn with_endpoint(config: &FlightExporterConfig, endpoint: Endpoint, source: Option<Arc<dyn TokenSource>>) -> Self {
+        let auth = source.map(BearerAuth::new);
         Self {
             warnings: FailureWarnings::new(&endpoint),
             endpoint,
             timeout: config.timeout,
             registration: config.registration,
             downstream_versions: HashMap::new(),
+            header: auth.as_ref().map(BearerAuth::header).unwrap_or_default(),
+            auth,
         }
+    }
+
+    /// A lazily connecting client whose every RPC carries the current bearer token, if `auth` is configured.
+    fn client(&self) -> ForwardClient {
+        FlightServiceClient::with_interceptor(self.endpoint.connect_lazy(), self.header.clone())
     }
 
     /// Reports the outcome of one forwarded batch and hands the feedback layer the unchanged failure.
@@ -269,16 +308,29 @@ impl ArrowFlightExporter {
         }
     }
 
-    async fn forward(
-        &mut self,
-        client: &mut FlightServiceClient<Channel>,
-        pdata: &OtapPdata,
-    ) -> Result<(), ForwardFailure> {
+    async fn forward(&mut self, client: &mut ForwardClient, pdata: &OtapPdata) -> Result<(), ForwardFailure> {
+        let result = self.forward_records(client, pdata).await;
+        match result {
+            // A token the downstream still rejects after one forced refresh may be accepted once the provider
+            // recovers, so the batch stays buffered instead of being refused.
+            Err(mut failure) if self.auth.is_some() && failure.code == Some(Code::Unauthenticated) => {
+                failure.failure = ExportFailure::Transient(failure.failure.to_string());
+                Err(failure)
+            }
+            result => result,
+        }
+    }
+
+    async fn forward_records(&mut self, client: &mut ForwardClient, pdata: &OtapPdata) -> Result<(), ForwardFailure> {
         let (_, payload) = pdata.clone().into_parts();
         let Ok(records) = payload.into_pdata_arrow() else {
             return Err(ExportFailure::Permanent("arrow_flight exporter requires Arrowcol pdata".to_owned()).into());
         };
-        for decoded in decode_record_set(*records).map_err(ExportFailure::Envelope)? {
+        let decoded = decode_record_set(*records).map_err(ExportFailure::Envelope)?;
+        if let Some(auth) = self.auth.as_mut() {
+            auth.ensure(SystemTime::now()).await.map_err(token_failure)?;
+        }
+        for decoded in decoded {
             let key = (decoded.envelope.table.clone(), decoded.envelope.target_schema_version);
             let version = match (self.registration, self.downstream_versions.get(&key)) {
                 (ForwardRegistration::SharedCatalog, _) => decoded.envelope.target_schema_version,
@@ -289,7 +341,7 @@ impl ArrowFlightExporter {
                     version
                 }
             };
-            if let Err(error) = self.put(client, &key.0, version, decoded.batch).await {
+            if let Err(error) = self.put_authorized(client, &key.0, version, decoded.batch).await {
                 self.downstream_versions.remove(&key);
                 return Err(error);
             }
@@ -297,9 +349,46 @@ impl ArrowFlightExporter {
         Ok(())
     }
 
+    /// After the downstream rejected the token, replaces it once; true when the RPC should be retried.
+    async fn reauthorize(&mut self, failure: &ForwardFailure) -> Result<bool, ForwardFailure> {
+        match self.auth.as_mut() {
+            Some(auth) if failure.code == Some(Code::Unauthenticated) => {
+                auth.force_refresh(SystemTime::now()).await.map_err(token_failure)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn put_authorized(
+        &mut self,
+        client: &mut ForwardClient,
+        table: &TableIdentity,
+        version: SchemaVersion,
+        batch: RecordBatch,
+    ) -> Result<(), ForwardFailure> {
+        match self.put(client, table, version, batch.clone()).await {
+            Err(failure) if self.reauthorize(&failure).await? => self.put(client, table, version, batch).await,
+            result => result,
+        }
+    }
+
+    async fn register_authorized(
+        &mut self,
+        client: &mut ForwardClient,
+        table: &TableIdentity,
+        ddl: &str,
+        fingerprint: SchemaFingerprint,
+    ) -> Result<DdlCompletionMetadata, ForwardFailure> {
+        match self.register(client, table, ddl, fingerprint).await {
+            Err(failure) if self.reauthorize(&failure).await? => self.register(client, table, ddl, fingerprint).await,
+            result => result,
+        }
+    }
+
     async fn replay_ddl(
-        &self,
-        client: &mut FlightServiceClient<Channel>,
+        &mut self,
+        client: &mut ForwardClient,
         envelope: &ArrowcolBatchEnvelope,
     ) -> Result<SchemaVersion, ForwardFailure> {
         let table = &envelope.table;
@@ -318,7 +407,7 @@ impl ArrowFlightExporter {
         let mut downstream = None;
         for version in &history {
             let completion = self
-                .register(client, table, version.canonical_ddl(), version.fingerprint())
+                .register_authorized(client, table, version.canonical_ddl(), version.fingerprint())
                 .await?;
             if completion.schema_fingerprint() != version.fingerprint() {
                 return Err(ExportFailure::Permanent(
@@ -333,7 +422,7 @@ impl ArrowFlightExporter {
 
     async fn register(
         &self,
-        client: &mut FlightServiceClient<Channel>,
+        client: &mut ForwardClient,
         table: &TableIdentity,
         ddl: &str,
         fingerprint: SchemaFingerprint,
@@ -354,8 +443,20 @@ impl ArrowFlightExporter {
         insert_ingest_metadata(&mut request, table, fingerprint)?;
         request.set_timeout(self.timeout);
         let response = client.do_put(request).await.map_err(status_failure)?;
-        let completion = decode_ddl_completion_metadata(response.metadata())
-            .map_err(|error| ExportFailure::Transient(error.to_string()))?;
+        let completion = match decode_ddl_completion_metadata(response.metadata()) {
+            Ok(completion) => completion,
+            Err(error) => {
+                // An authenticating proxy answers HTTP 401 without gRPC headers; its status surfaces only from the
+                // body, and must reach the forced token refresh.
+                if self.auth.is_some()
+                    && let Err(status) = response.into_inner().message().await
+                    && status.code() == Code::Unauthenticated
+                {
+                    return Err(status_failure(status));
+                }
+                return Err(ExportFailure::Transient(error.to_string()).into());
+            }
+        };
         let mut results = response.into_inner();
         while results.message().await.map_err(status_failure)?.is_some() {}
         Ok(completion)
@@ -363,7 +464,7 @@ impl ArrowFlightExporter {
 
     async fn put(
         &self,
-        client: &mut FlightServiceClient<Channel>,
+        client: &mut ForwardClient,
         table: &TableIdentity,
         version: SchemaVersion,
         batch: RecordBatch,
@@ -486,7 +587,7 @@ impl exporter::Exporter<OtapPdata> for ArrowFlightExporter {
         mut inbox: ExporterInbox<OtapPdata>,
         effect_handler: exporter::EffectHandler<OtapPdata>,
     ) -> Result<TerminalState, Error> {
-        let mut client = FlightServiceClient::new(self.endpoint.connect_lazy());
+        let mut client = self.client();
         loop {
             match inbox.recv().await? {
                 Message::PData(pdata) => {
@@ -504,7 +605,11 @@ impl exporter::Exporter<OtapPdata> for ArrowFlightExporter {
 
 fn validate_exporter_config(value: &serde_json::Value) -> Result<(), otel_arrow_dfe_config::error::Error> {
     let config: FlightExporterConfig = parse_config(value)?;
-    config.endpoint().map(drop).map_err(config_error)
+    config.endpoint().map_err(config_error)?;
+    config
+        .auth
+        .map_or(Ok(()), |auth| crate::forward_auth::check_supported(auth.source))
+        .map_err(config_error)
 }
 
 fn create_exporter(
@@ -557,6 +662,8 @@ mod tests {
 
     use super::*;
     use crate::envelope::encode_record_batch;
+    use crate::forward_auth::tests::{ScriptedSource, in_one_hour};
+    use crate::forward_auth::{FORWARD_TOKEN_PIPE_ENV, ForwardAuthKind, TokenSourceKind};
     use crate::metrics::RuntimeMetrics;
     use crate::receiver::tests::{CaptureSender, ready_collector};
     use crate::receiver::{DfeAdmission, PdataSender, allow_all_authenticator};
@@ -568,6 +675,88 @@ mod tests {
         routing: Arc<MemoryRoutingStore>,
         instance_id: CollectorInstanceId,
         sender: Arc<CaptureSender>,
+    }
+
+    /// Stands in for an authenticating front end such as MISE: admits only `Bearer <expected>` (anything when
+    /// `expected` is unset) and records every presented `authorization` value.
+    #[derive(Clone, Default)]
+    struct TokenGate {
+        expected: Arc<Mutex<Option<String>>>,
+        seen: Arc<Mutex<Vec<Option<String>>>>,
+        /// Reject as an HTTP proxy does (401 without gRPC headers) instead of with a gRPC status.
+        http_401: bool,
+    }
+
+    impl TokenGate {
+        fn expecting(token: &str, http_401: bool) -> Self {
+            let gate = Self {
+                http_401,
+                ..Self::default()
+            };
+            gate.expect(token);
+            gate
+        }
+
+        fn expect(&self, token: &str) {
+            *self.expected.lock().expect("gate lock") = Some(format!("Bearer {token}"));
+        }
+
+        fn seen(&self) -> Vec<Option<String>> {
+            self.seen.lock().expect("gate lock").clone()
+        }
+    }
+
+    #[derive(Clone)]
+    struct Gated<S> {
+        inner: S,
+        gate: TokenGate,
+    }
+
+    impl<S: tonic::server::NamedService> tonic::server::NamedService for Gated<S> {
+        const NAME: &'static str = S::NAME;
+    }
+
+    impl<S, B, RB> tonic::codegen::Service<tonic::codegen::http::Request<B>> for Gated<S>
+    where
+        S: tonic::codegen::Service<tonic::codegen::http::Request<B>, Response = tonic::codegen::http::Response<RB>>,
+        S::Future: Send + 'static,
+        S::Error: Send + 'static,
+        RB: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
+        RB::Error: Into<tonic::codegen::StdError>,
+    {
+        type Response = tonic::codegen::http::Response<tonic::body::Body>;
+        type Error = S::Error;
+        type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(
+            &mut self,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            self.inner.poll_ready(cx)
+        }
+
+        fn call(&mut self, request: tonic::codegen::http::Request<B>) -> Self::Future {
+            let presented = request
+                .headers()
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let expected = self.gate.expected.lock().expect("gate lock").clone();
+            let admitted = expected.is_none() || presented == expected;
+            self.gate.seen.lock().expect("gate lock").push(presented);
+            if admitted {
+                let response = self.inner.call(request);
+                return Box::pin(async move { response.await.map(|response| response.map(tonic::body::Body::new)) });
+            }
+            let response = if self.gate.http_401 {
+                let mut response = tonic::codegen::http::Response::new(tonic::body::Body::empty());
+                *response.status_mut() = tonic::codegen::http::StatusCode::UNAUTHORIZED;
+                response
+            } else {
+                Status::unauthenticated("bearer token rejected").into_http()
+            };
+            Box::pin(async move { Ok(response) })
+        }
     }
 
     /// Mirrors the router, which cannot route any `DoPut`, DDL included, without collector routing metadata.
@@ -586,10 +775,10 @@ mod tests {
     }
 
     async fn downstream(allow_ddl: bool) -> Result<Downstream> {
-        serve_downstream(allow_ddl, None).await
+        serve_downstream(allow_ddl, None, TokenGate::default()).await
     }
 
-    async fn serve_downstream(allow_ddl: bool, tls: Option<Identity>) -> Result<Downstream> {
+    async fn serve_downstream(allow_ddl: bool, tls: Option<Identity>, gate: TokenGate) -> Result<Downstream> {
         let catalog = Arc::new(MemoryCatalogStore::new());
         let control = Arc::new(CatalogControlPlane::new(
             DdlParser::default(),
@@ -639,7 +828,10 @@ mod tests {
         drop(tokio::spawn(
             server
                 .layer(InterceptorLayer::new(require_routing_metadata))
-                .add_service(service.into_tonic_service())
+                .add_service(Gated {
+                    inner: service.into_tonic_service(),
+                    gate,
+                })
                 .serve_with_incoming(TcpListenerStream::new(listener)),
         ));
         Ok(Downstream {
@@ -688,15 +880,52 @@ mod tests {
         )))
     }
 
-    fn exporter(endpoint: &str) -> Result<(ArrowFlightExporter, FlightServiceClient<Channel>)> {
+    fn exporter(endpoint: &str) -> Result<(ArrowFlightExporter, ForwardClient)> {
         let config = FlightExporterConfig {
             endpoint: endpoint.to_owned(),
             timeout: Duration::from_secs(10),
             registration: ForwardRegistration::ReplayDdl,
+            auth: None,
         };
         let exporter = ArrowFlightExporter::new(&config).map_err(anyhow::Error::msg)?;
-        let client = FlightServiceClient::new(exporter.endpoint.connect_lazy());
+        let client = exporter.client();
         Ok((exporter, client))
+    }
+
+    const BEARER_SDK_PIPE: ForwardAuthConfig = ForwardAuthConfig {
+        kind: ForwardAuthKind::Bearer,
+        source: TokenSourceKind::SdkPipe,
+    };
+
+    /// An authenticated exporter whose tokens come from `source` instead of the SDK pipe.
+    fn authenticated_exporter(
+        endpoint: &str,
+        source: &Arc<ScriptedSource>,
+    ) -> Result<(ArrowFlightExporter, ForwardClient)> {
+        let config = FlightExporterConfig {
+            endpoint: endpoint.to_owned(),
+            timeout: Duration::from_secs(10),
+            registration: ForwardRegistration::ReplayDdl,
+            auth: Some(BEARER_SDK_PIPE),
+        };
+        let endpoint = config
+            .build_endpoint(|| Err("test downstreams are plaintext".to_owned()))
+            .map_err(anyhow::Error::msg)?;
+        let exporter =
+            ArrowFlightExporter::with_endpoint(&config, endpoint, Some(Arc::clone(source) as Arc<dyn TokenSource>));
+        let client = exporter.client();
+        Ok((exporter, client))
+    }
+
+    fn delivered_rows(downstream: &Downstream) -> usize {
+        downstream
+            .sender
+            .sent
+            .lock()
+            .expect("capture lock")
+            .iter()
+            .map(|(_, pdata)| pdata.clone().num_items())
+            .sum()
     }
 
     #[derive(Clone, Default)]
@@ -999,20 +1228,22 @@ mod tests {
             let downstream = serve_downstream(
                 true,
                 Some(Identity::from_pem(leaf_pem.clone(), leaf_key.serialize_pem())),
+                TokenGate::default(),
             )
             .await?;
             let config = FlightExporterConfig {
                 endpoint: downstream.endpoint.clone(),
                 timeout: Duration::from_secs(10),
                 registration: ForwardRegistration::ReplayDdl,
+                auth: None,
             };
             let endpoint = config
                 .build_endpoint(|| {
                     Ok(ClientTlsConfig::new().ca_certificate(tonic::transport::Certificate::from_pem(trusted_pem)))
                 })
                 .map_err(anyhow::Error::msg)?;
-            let mut exporter = ArrowFlightExporter::with_endpoint(&config, endpoint);
-            let mut client = FlightServiceClient::new(exporter.endpoint.connect_lazy());
+            let mut exporter = ArrowFlightExporter::with_endpoint(&config, endpoint, None);
+            let mut client = exporter.client();
             let result = exporter
                 .forward(&mut client, &pdata(&table, &schema, vec![1, 2])?)
                 .await;
@@ -1038,6 +1269,211 @@ mod tests {
                 .expect_err("an override must be rejected");
             assert!(error.contains(name), "{error}");
             assert!(!error.contains("/private/trust"), "{error}");
+        }
+    }
+
+    /// Scenario: legacy configs, an authenticated config, and authenticated configs over unsafe transports.
+    /// Guarantees: configs without `auth` validate as before; `auth` is strict, requires https (or loopback http)
+    /// and, at exporter construction, the SDK pipe variable.
+    #[test]
+    fn exporter_auth_config_is_strict_and_optional() {
+        let _ = otel_arrow_dfe_otap::crypto::install_crypto_provider();
+        let legacy = serde_json::json!({"endpoint": "http://gateway.example:32010", "timeout": "5s"});
+        let parsed: FlightExporterConfig = serde_json::from_value(legacy.clone()).expect("legacy");
+        assert_eq!(parsed.auth, None);
+        validate_exporter_config(&legacy).expect("legacy configs are unchanged");
+
+        let auth = serde_json::json!({"type": "bearer", "source": "sdk_pipe"});
+        let secured = serde_json::json!({"endpoint": "https://gateway.example", "auth": auth});
+        let parsed: FlightExporterConfig = serde_json::from_value(secured.clone()).expect("auth");
+        assert_eq!(parsed.auth, Some(BEARER_SDK_PIPE));
+        assert_eq!(validate_exporter_config(&secured).is_ok(), cfg!(windows));
+        let error = ArrowFlightExporter::new(&parsed)
+            .err()
+            .expect("no SDK pipe in a unit test");
+        let expected = if cfg!(windows) {
+            FORWARD_TOKEN_PIPE_ENV
+        } else {
+            "requires Windows"
+        };
+        assert!(error.contains(expected), "{error}");
+
+        for invalid in [
+            serde_json::json!({"endpoint": "http://gateway.example:32010", "auth": auth}),
+            serde_json::json!({"endpoint": "http://localhost:32010", "auth": auth}),
+            serde_json::json!({"endpoint": "https://gateway.example", "auth": {"type": "bearer", "source": "sdk_pipe", "token": "inline"}}),
+            serde_json::json!({"endpoint": "https://gateway.example", "auth": auth, "token": "inline"}),
+        ] {
+            assert!(validate_exporter_config(&invalid).is_err(), "{invalid}");
+        }
+        let loopback = serde_json::json!({"endpoint": "http://127.0.0.1:42400", "auth": auth});
+        assert_eq!(validate_exporter_config(&loopback).is_ok(), cfg!(windows));
+    }
+
+    /// Scenario: forwarding with and without `auth` through a downstream that records `authorization` headers.
+    /// Guarantees: every RPC, DDL replay and each DoPut, carries the cached bearer token; without `auth` none does.
+    #[tokio::test]
+    async fn bearer_token_reaches_ddl_replay_and_every_do_put() -> Result<()> {
+        let (table, schema) =
+            upstream_table("CREATE TABLE chain.bearer.events (id BIGINT NOT NULL, body STRING) USING DELTA").await?;
+        let gate = TokenGate::expecting("tok-valid-41f2", false);
+        let downstream = serve_downstream(true, None, gate.clone()).await?;
+        let source = Arc::new(ScriptedSource::new([Ok(("tok-valid-41f2", in_one_hour()))]));
+        let (mut exporter, mut client) = authenticated_exporter(&downstream.endpoint, &source)?;
+        for ids in [vec![1, 2], vec![3]] {
+            exporter
+                .forward(&mut client, &pdata(&table, &schema, ids)?)
+                .await
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        }
+        assert_eq!(delivered_rows(&downstream), 3);
+        assert_eq!(source.requests(), [false], "the token is cached between batches");
+        assert_eq!(gate.seen(), vec![Some("Bearer tok-valid-41f2".to_owned()); 3]);
+
+        let open = TokenGate::default();
+        let unauthenticated = serve_downstream(true, None, open.clone()).await?;
+        let (mut exporter, mut client) = self::exporter(&unauthenticated.endpoint)?;
+        exporter
+            .forward(&mut client, &pdata(&table, &schema, vec![4])?)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        assert_eq!(
+            open.seen(),
+            [None, None],
+            "an exporter without auth sends no credentials"
+        );
+        Ok(())
+    }
+
+    /// Scenario: the downstream rejects the cached token, as a gRPC status and as an HTTP 401 from a proxy, first on
+    /// DDL replay and later on a DoPut after rotation.
+    /// Guarantees: one forced refresh replaces the token, the rejected RPC is retried once, and the batch is
+    /// delivered.
+    #[tokio::test]
+    async fn rejected_token_is_force_refreshed_and_the_rpc_retried_once() -> Result<()> {
+        for http_401 in [false, true] {
+            let (table, schema) = upstream_table(&format!(
+                "CREATE TABLE chain.refresh{}.events (id BIGINT NOT NULL, body STRING) USING DELTA",
+                u8::from(http_401)
+            ))
+            .await?;
+            let gate = TokenGate::expecting("tok-fresh-9c1e", http_401);
+            let downstream = serve_downstream(true, None, gate.clone()).await?;
+            let source = Arc::new(ScriptedSource::new([
+                Ok(("tok-stale-5b7d", in_one_hour())),
+                Ok(("tok-fresh-9c1e", in_one_hour())),
+                Ok(("tok-rotated-d04a", in_one_hour())),
+            ]));
+            let (mut exporter, mut client) = authenticated_exporter(&downstream.endpoint, &source)?;
+            exporter
+                .forward(&mut client, &pdata(&table, &schema, vec![1])?)
+                .await
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            assert_eq!(source.requests(), [false, true]);
+            assert_eq!(
+                gate.seen(),
+                ["tok-stale-5b7d", "tok-fresh-9c1e", "tok-fresh-9c1e"].map(|token| Some(format!("Bearer {token}")))
+            );
+
+            gate.expect("tok-rotated-d04a");
+            exporter
+                .forward(&mut client, &pdata(&table, &schema, vec![2, 3])?)
+                .await
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            assert_eq!(source.requests(), [false, true, true], "http_401={http_401}");
+            assert_eq!(
+                gate.seen().len(),
+                5,
+                "DoPut rejected once, then retried: http_401={http_401}"
+            );
+            assert_eq!(delivered_rows(&downstream), 3);
+        }
+        Ok(())
+    }
+
+    /// Scenario: the downstream keeps rejecting a refreshed token, the token source is down, and a forced refresh
+    /// fails.
+    /// Guarantees: each failure is transient, so durable_buffer keeps and retries the batch; nothing is sent
+    /// without a token; logs and NACK text never contain a token.
+    #[tokio::test]
+    async fn authentication_failures_are_transient_and_redacted() -> Result<()> {
+        let (table, schema) =
+            upstream_table("CREATE TABLE chain.denied.events (id BIGINT NOT NULL, body STRING) USING DELTA").await?;
+        let gate = TokenGate::expecting("tok-accepted-0e88", true);
+        let downstream = serve_downstream(true, None, gate.clone()).await?;
+        let (logs, _guard) = capture_warnings();
+
+        let rejected = Arc::new(ScriptedSource::new([Ok(("tok-wrong-77aa", in_one_hour()))]));
+        let (mut exporter, mut client) = authenticated_exporter(&downstream.endpoint, &rejected)?;
+        let failure = exporter
+            .forward(&mut client, &pdata(&table, &schema, vec![1])?)
+            .await
+            .expect_err("a rejected token must fail");
+        assert_eq!(failure.code, Some(Code::Unauthenticated));
+        assert!(!failure.failure.permanent(), "{failure}");
+        assert_eq!(
+            rejected.requests(),
+            [false, true],
+            "exactly one forced refresh per batch"
+        );
+        assert_eq!(gate.seen().len(), 2);
+        let nack = exporter.observe(Err(failure), Instant::now()).expect_err("nack");
+        assert!(!nack.permanent());
+
+        let gate_calls = gate.seen().len();
+        for (replies, expected) in [
+            (vec![Err(TokenError::Unavailable)], TokenError::Unavailable),
+            (
+                vec![Ok(("tok-wrong-77aa", in_one_hour())), Err(TokenError::ProviderFailed)],
+                TokenError::ProviderFailed,
+            ),
+        ] {
+            let source = Arc::new(ScriptedSource::new(replies));
+            let (mut exporter, mut client) = authenticated_exporter(&downstream.endpoint, &source)?;
+            let failure = exporter
+                .forward(&mut client, &pdata(&table, &schema, vec![2])?)
+                .await
+                .expect_err("no usable token");
+            assert_eq!(failure.origin, FailureOrigin::Token(expected));
+            assert!(!failure.failure.permanent(), "{failure}");
+        }
+        assert_eq!(
+            gate.seen().len(),
+            gate_calls + 1,
+            "only the token that existed was ever sent"
+        );
+        assert_eq!(delivered_rows(&downstream), 0);
+
+        // A downstream that echoes the credential has it removed before the NACK reason leaves the exporter.
+        let echoed = status_failure(Status::unauthenticated("rejected authorization: Bearer tok-wrong-77aa"));
+        assert!(!arrowcol_buffer::safe_error_message(&echoed.to_string()).contains("tok-wrong-77aa"));
+        let lines = logs.lines();
+        assert!(
+            lines.iter().any(|line| line.contains("grpc_code=Unauthenticated")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.contains("tok-")),
+            "tokens must never be logged: {lines:?}"
+        );
+        Ok(())
+    }
+
+    /// Scenario: forwarding fails because no token is available.
+    /// Guarantees: the warning names the token failure kind as its class and carries no gRPC code.
+    #[test]
+    fn token_failures_are_logged_with_a_bounded_class() {
+        let (logs, _guard) = capture_warnings();
+        let mut warnings = FailureWarnings::new(&Endpoint::from_static("https://gateway.example"));
+        warnings.failed(&token_failure(TokenError::ProviderTimeout), Instant::now());
+        let lines = logs.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        for expected in [
+            "class=\"token_provider_timeout\"",
+            "grpc_code=none",
+            "endpoint=gateway.example:443",
+        ] {
+            assert!(lines[0].contains(expected), "missing {expected}: {}", lines[0]);
         }
     }
 }

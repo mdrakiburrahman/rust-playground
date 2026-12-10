@@ -127,4 +127,80 @@ public sealed class WindowsLocalRuntimeTests
 
         Assert.All(invalid, yaml => Assert.Throws<InvalidDataException>(() => WindowsLocalRuntime.ValidateCollectorConfig(yaml)));
     }
+
+    private static readonly string Authenticated = Forwarding.Replace(
+        "      endpoint: 'https://mdrrahman-arrowcollector.australiaeast.arcdatadogfood.com:443'",
+        "      endpoint: 'https://mdrrahman-arrowcollector.australiaeast.arcdatadogfood.com:443'\n" +
+        "              auth:\n" +
+        "                type: bearer\n" +
+        "                source: sdk_pipe",
+        StringComparison.Ordinal);
+
+    [Fact]
+    public void ForwardingAuthAndTokenProviderMustAgree()
+    {
+        Assert.NotEqual(Forwarding, Authenticated);
+        WindowsLocalRuntime.ValidateForwardingAuth(Authenticated, forwardingTokenProvider: true);
+        WindowsLocalRuntime.ValidateForwardingAuth(Forwarding, forwardingTokenProvider: false);
+        foreach (var flow in new[] { "auth: { type: bearer, source: sdk_pipe }", "auth: {source: 'sdk_pipe', type: bearer}", "source: \"sdk_pipe\" # SCM" })
+            WindowsLocalRuntime.ValidateForwardingAuth(Forwarding + "\n                      " + flow, forwardingTokenProvider: true);
+
+        var missingProvider = Assert.Throws<InvalidDataException>(() =>
+            WindowsLocalRuntime.ValidateForwardingAuth(Authenticated, forwardingTokenProvider: false));
+        Assert.Contains("ForwardingTokenProvider is not set", missingProvider.Message, StringComparison.Ordinal);
+        foreach (var unused in new[]
+        {
+            Forwarding,
+            Authenticated.Replace("source: sdk_pipe", "# source: sdk_pipe", StringComparison.Ordinal),
+            Forwarding + "\n                      path: 'C:/data/source_sdk_pipe'",
+            Forwarding + "\n                      data_source: sdk_pipe",
+        })
+        {
+            var error = Assert.Throws<InvalidDataException>(() => WindowsLocalRuntime.ValidateForwardingAuth(unused, forwardingTokenProvider: true));
+            Assert.Contains("no exporter:arrow_flight", error.Message, StringComparison.Ordinal);
+        }
+
+        var root = Directory.CreateTempSubdirectory("arrowcol-runtime-");
+        var pinned = new List<FileStream>();
+        try
+        {
+            var source = Path.Combine(root.FullName, "shared-collector.yaml");
+            File.WriteAllText(source, Authenticated);
+            Assert.Throws<InvalidDataException>(() => WindowsLocalRuntime.PrepareCollectorConfig(
+                root.FullName, Path.Combine(root.FullName, WindowsLocalRuntime.RuntimeFolder), source, pinned, null));
+        }
+        finally
+        {
+            foreach (var stream in pinned) stream.Dispose();
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task TokenProviderRequiresACallerConfigBeforeAnythingStarts()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "The local runtime is Windows-only");
+        var options = new WindowsLocalRuntimeOptions(Path.Combine(Path.GetTempPath(), $"arrowcol-unused-{Guid.NewGuid():N}"))
+        {
+            ForwardingTokenProvider = _ => ValueTask.FromResult(new ForwardingToken("t", DateTimeOffset.UtcNow.AddHours(1))),
+        };
+        var error = await Assert.ThrowsAsync<ArgumentException>(() => WindowsLocalRuntime.StartAsync(options, TestContext.Current.CancellationToken));
+        Assert.Contains("CollectorConfigPath", error.Message, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(options.Root));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => WindowsLocalRuntime.StartAsync(
+            options with { CollectorConfigPath = @"C:\collector.yaml", ForwardingTokenTimeout = TimeSpan.Zero }, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public void OnlyTheCollectorReceivesTheTokenPipe()
+    {
+        var environment = new Dictionary<string, string?>
+        {
+            ["PATH"] = "path",
+            ["ARROWCOL_FORWARD_TOKEN_PIPE"] = @"\\.\pipe\inherited",
+        };
+        WindowsLocalRuntime.SetEnvironment(environment, "identity.key", null, @"\\.\pipe\arrowcol-token-abc");
+        Assert.Equal(@"\\.\pipe\arrowcol-token-abc", environment["ARROWCOL_FORWARD_TOKEN_PIPE"]);
+        Assert.DoesNotContain("ARROWCOL_FORWARD_TOKEN_PIPE", Launched(deltaRoot: null).Keys);
+    }
 }
