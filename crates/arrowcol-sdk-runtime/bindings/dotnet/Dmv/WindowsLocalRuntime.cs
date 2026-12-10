@@ -40,6 +40,20 @@ public sealed record WindowsLocalRuntimeOptions(string Root)
     /// <summary>Bound for each process to exit during <see cref="WindowsLocalRuntime.StopAsync"/>.</summary>
     public TimeSpan DrainTimeout { get; init; } = TimeSpan.FromSeconds(85);
     public Action<string>? Log { get; init; }
+    /// <summary>
+    /// Supplies bearer tokens to a caller collector config whose <c>exporter:arrow_flight</c> sets
+    /// <c>auth: { type: bearer, source: sdk_pipe }</c>, over a private named pipe that only the launched collector can
+    /// use. Invoked once per collector request: on first use and ahead of expiry, and with
+    /// <see cref="ForwardingTokenRequest.ForceRefresh"/> set after the downstream rejected a token, when the cache must
+    /// be bypassed. The token is never logged or written to disk. Requires <see cref="CollectorConfigPath"/>, and start
+    /// fails unless the config and this option agree.
+    /// </summary>
+    public Func<ForwardingTokenRequest, CancellationToken, ValueTask<ForwardingToken>>? ForwardingTokenProvider { get; init; }
+    /// <summary>
+    /// Bound for each <see cref="ForwardingTokenProvider"/> call, after which it is cancelled and the collector keeps
+    /// the batch buffered. Keep it below the collector's 30-second wait for a token.
+    /// </summary>
+    public TimeSpan ForwardingTokenTimeout { get; init; } = TimeSpan.FromSeconds(20);
 }
 
 /// <summary>
@@ -66,6 +80,10 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
     private static readonly Regex CatalogLine = new(
         @"^[ \t]*endpoint[ \t]*:[ \t]*(?:""http://127\.0\.0\.1:8817""|'http://127\.0\.0\.1:8817'|http://127\.0\.0\.1:8817)[ \t]*(?:#.*)?\r?$",
         RegexOptions.Multiline | RegexOptions.CultureInvariant);
+    // An uncommented `source: sdk_pipe` in block or flow style, the token source of an authenticated arrow_flight exporter.
+    private static readonly Regex SdkPipeSource = new(
+        @"^[^#\r\n]*?(?<![\w-])source[ \t]*:[ \t]*(?:""sdk_pipe""|'sdk_pipe'|sdk_pipe)[ \t]*(?:[,}#]|\r?$)",
+        RegexOptions.Multiline | RegexOptions.CultureInvariant);
     private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(500);
 
     private readonly WindowsLocalRuntimeOptions options;
@@ -81,6 +99,7 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
     private Process? dataflowProcess;
     private BoundedLog? catalogLog;
     private BoundedLog? dataflowLog;
+    private ForwardingTokenServer? tokenServer;
     private string runtimeDirectory = "";
     private string keyFile = "";
     private volatile bool running;
@@ -116,6 +135,12 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(options), "Timeouts must be positive.");
         if (options.CollectorConfigPath is { } config && (string.IsNullOrWhiteSpace(config) || !Path.IsPathFullyQualified(config)))
             throw new ArgumentException("CollectorConfigPath must be an absolute path.", nameof(options));
+        if (options.ForwardingTokenTimeout <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "ForwardingTokenTimeout must be positive.");
+        if (options.ForwardingTokenProvider is not null && options.CollectorConfigPath is null)
+            throw new ArgumentException(
+                "ForwardingTokenProvider requires a CollectorConfigPath whose exporter:arrow_flight sets auth: { type: bearer, source: sdk_pipe }.",
+                nameof(options));
         var runtime = new WindowsLocalRuntime(options);
         try
         {
@@ -144,7 +169,8 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
         var contracts = Prepare("contracts");
         var logDirectory = Prepare("logs");
         DeltaRoot = Prepare("delta");
-        var collectorConfig = PrepareCollectorConfig(root, runtimeDirectory, options.CollectorConfigPath, pinned, options.Log);
+        var collectorConfig = PrepareCollectorConfig(
+            root, runtimeDirectory, options.CollectorConfigPath, pinned, options.Log, options.ForwardingTokenProvider is not null);
         keyFile = EnsureKey(Path.Combine(root, "identity.key"));
         foreach (var port in Ports) EnsurePortFree(port);
 
@@ -156,14 +182,17 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
         job = JobHandle.Create();
         catalogLog = OpenLog(Path.Combine(logDirectory, "catalog.log"));
         dataflowLog = OpenLog(Path.Combine(logDirectory, "dataflow.log"));
-        catalogProcess = Launch(CatalogExe, catalogLog, DeltaRoot,
+        catalogProcess = Launch(CatalogExe, catalogLog, DeltaRoot, null,
             "--listen", CatalogListen, "--warehouse-root", new Uri(DeltaRoot).AbsoluteUri, "--state-dir", state,
             "--ddl-dir", ddl, "--ddl-auth-mode", "signed_identity", "--ingestion-layout", "--shutdown-on-stdin-eof");
         await WaitReadyAsync(catalogProcess, catalogLog, "catalog", CatalogHealthyAsync, startup.Token, cancellationToken)
             .ConfigureAwait(false);
         // The Delta variables configure the packaged collector's Delta exporter; a caller config owns its exporters.
+        if (options.ForwardingTokenProvider is { } provider)
+            tokenServer = ForwardingTokenServer.Start(provider, options.ForwardingTokenTimeout, options.Log);
         dataflowProcess = Launch(DataflowExe, dataflowLog, options.CollectorConfigPath is null ? DeltaRoot : null,
-            "--config", collectorConfig);
+            tokenServer?.PipeName, "--config", collectorConfig);
+        tokenServer?.Authorize(dataflowProcess);
         await WaitReadyAsync(dataflowProcess, dataflowLog, "collector", async token =>
             await OkAsync(ReadyUrl, token).ConfigureAwait(false) && await OkAsync(StatusUrl, token).ConfigureAwait(false),
             startup.Token, cancellationToken).ConfigureAwait(false);
@@ -268,7 +297,7 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
     }
 
     [SupportedOSPlatform("windows")]
-    private Process Launch(string executable, BoundedLog log, string? deltaRoot, params string[] arguments)
+    private Process Launch(string executable, BoundedLog log, string? deltaRoot, string? tokenPipe, params string[] arguments)
     {
         var info = new ProcessStartInfo(Path.Combine(runtimeDirectory, executable))
         {
@@ -280,7 +309,7 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
             WorkingDirectory = root,
         };
         foreach (var argument in arguments) info.ArgumentList.Add(argument);
-        SetEnvironment(info.Environment, keyFile, deltaRoot);
+        SetEnvironment(info.Environment, keyFile, deltaRoot, tokenPipe);
         var process = new Process { StartInfo = info, EnableRaisingEvents = true };
         process.OutputDataReceived += (_, line) => log.Write(line.Data);
         process.ErrorDataReceived += (_, line) => log.Write(line.Data);
@@ -370,9 +399,11 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
 
     /// <summary>
     /// Replaces inherited <c>ARROWCOL_*</c> variables with the key file and, when <paramref name="deltaRoot"/> is set,
-    /// the Delta root and hourly ingestion partitioning.
+    /// the Delta root and hourly ingestion partitioning, and when <paramref name="tokenPipe"/> is set, the forwarding
+    /// token pipe.
     /// </summary>
-    internal static void SetEnvironment(IDictionary<string, string?> environment, string keyFile, string? deltaRoot)
+    internal static void SetEnvironment(
+        IDictionary<string, string?> environment, string keyFile, string? deltaRoot, string? tokenPipe = null)
     {
         foreach (var name in environment.Keys.Where(key => key.StartsWith("ARROWCOL_", StringComparison.OrdinalIgnoreCase)).ToList())
             environment.Remove(name);
@@ -382,6 +413,7 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
             environment["ARROWCOL_DELTA_ROOT"] = deltaRoot.Replace('\\', '/');
             environment["ARROWCOL_PARTITION_GRANULARITY"] = "hour";
         }
+        if (tokenPipe is not null) environment[ForwardingTokenServer.EnvironmentVariable] = tokenPipe;
         if (!environment.ContainsKey("RUST_LOG")) environment["RUST_LOG"] = "warn";
     }
 
@@ -390,7 +422,8 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
     /// <paramref name="root"/>, held open against writes, checked and logged with its SHA-256.
     /// </summary>
     internal static string PrepareCollectorConfig(
-        string root, string runtimeDirectory, string? callerConfig, List<FileStream> pinned, Action<string>? log)
+        string root, string runtimeDirectory, string? callerConfig, List<FileStream> pinned, Action<string>? log,
+        bool forwardingTokenProvider = false)
     {
         if (callerConfig is null) return Path.Combine(runtimeDirectory, ConfigFile);
         var path = Path.Combine(root, CallerConfigFile);
@@ -400,9 +433,26 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
         pinned.Add(stream);
         var bytes = new byte[stream.Length];
         stream.ReadExactly(bytes);
-        ValidateCollectorConfig(Encoding.UTF8.GetString(bytes));
+        var yaml = Encoding.UTF8.GetString(bytes);
+        ValidateCollectorConfig(yaml);
+        ValidateForwardingAuth(yaml, forwardingTokenProvider);
         log?.Invoke($"ArrowCol collector config {path} (from {callerConfig}) SHA-256 {Convert.ToHexString(SHA256.HashData(bytes))}");
         return path;
+    }
+
+    /// <summary>
+    /// Requires <see cref="WindowsLocalRuntimeOptions.ForwardingTokenProvider"/> exactly when the config has an
+    /// uncommented <c>source: sdk_pipe</c>, so neither a token nor an exporter's credentials go missing silently.
+    /// </summary>
+    internal static void ValidateForwardingAuth(string yaml, bool forwardingTokenProvider)
+    {
+        var usesPipe = SdkPipeSource.IsMatch(yaml);
+        if (usesPipe && !forwardingTokenProvider)
+            throw new InvalidDataException(
+                "Collector config sets an exporter auth source: sdk_pipe, but WindowsLocalRuntimeOptions.ForwardingTokenProvider is not set");
+        if (!usesPipe && forwardingTokenProvider)
+            throw new InvalidDataException(
+                "WindowsLocalRuntimeOptions.ForwardingTokenProvider is set, but no exporter:arrow_flight in the collector config sets auth: { type: bearer, source: sdk_pipe }");
     }
 
     /// <summary>
@@ -527,6 +577,9 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
     {
         running = false;
         stopping = true;
+        // Before the processes go away, so no provider call runs once StopAsync or a failed start returns.
+        tokenServer?.Dispose();
+        tokenServer = null;
         foreach (var process in new[] { dataflowProcess, catalogProcess })
         {
             if (process is null) continue;

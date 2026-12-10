@@ -18,6 +18,7 @@ mod config;
 mod envelope;
 mod exporter;
 mod flight_exporter;
+mod forward_auth;
 mod isolation;
 mod metrics;
 mod receiver;
@@ -38,6 +39,9 @@ pub use envelope::{
 pub use exporter::{ARROW_DELTALAKE_EXPORTER, ARROW_DELTALAKE_EXPORTER_URN, GenericDeltaExporter};
 pub use flight_exporter::{
     ARROW_FLIGHT_EXPORTER, ARROW_FLIGHT_EXPORTER_URN, ArrowFlightExporter, FlightExporterConfig, ForwardRegistration,
+};
+pub use forward_auth::{
+    BearerToken, FORWARD_TOKEN_PIPE_ENV, ForwardAuthConfig, ForwardAuthKind, TokenError, TokenSource, TokenSourceKind,
 };
 pub use isolation::isolation_stage_snapshot;
 pub use metrics::{
