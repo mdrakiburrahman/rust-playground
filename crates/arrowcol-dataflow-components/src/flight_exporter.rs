@@ -42,8 +42,9 @@ use tonic::{Code, Request, Status};
 
 use crate::config::{config_error, parse_config};
 use crate::envelope::{ArrowcolBatchEnvelope, decode_record_set};
-use crate::exporter::{ExportFailure, complete_publication};
+use crate::exporter::{BacklogRelease, ExportFailure, complete_publication};
 use crate::forward_auth::{BearerAuth, BearerHeader, ForwardAuthConfig, TokenError, TokenSource};
+use crate::metrics::RuntimeMetrics;
 
 /// Forwarding client; its interceptor adds the bearer header when `auth` is configured.
 type ForwardClient = FlightServiceClient<InterceptedService<Channel, BearerHeader>>;
@@ -264,6 +265,9 @@ pub struct ArrowFlightExporter {
     warnings: FailureWarnings,
     auth: Option<BearerAuth>,
     header: BearerHeader,
+    metrics: Arc<RuntimeMetrics>,
+    /// Durable-backlog releases for the batches of the pdata being forwarded, settled once its outcome is final.
+    releases: Vec<BacklogRelease>,
 }
 
 impl ArrowFlightExporter {
@@ -286,7 +290,15 @@ impl ArrowFlightExporter {
             downstream_versions: HashMap::new(),
             header: auth.as_ref().map(BearerAuth::header).unwrap_or_default(),
             auth,
+            metrics: crate::metrics::global_metrics(),
+            releases: Vec::new(),
         }
+    }
+
+    #[cfg(test)]
+    fn with_metrics(mut self, metrics: Arc<RuntimeMetrics>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     /// A lazily connecting client whose every RPC carries the current bearer token, if `auth` is configured.
@@ -308,6 +320,22 @@ impl ArrowFlightExporter {
         }
     }
 
+    /// Forwards one pdata, reports it, and settles its durable backlog: released when delivered or permanently
+    /// refused, kept when the failure is transient because the durable buffer retries it.
+    async fn export(
+        &mut self,
+        client: &mut ForwardClient,
+        pdata: &OtapPdata,
+        now: Instant,
+    ) -> Result<(), ExportFailure> {
+        let result = self.forward(client, pdata).await;
+        let result = self.observe(result, now);
+        for release in self.releases.drain(..) {
+            release.settle(result.as_ref().map(|_| ()));
+        }
+        result
+    }
+
     async fn forward(&mut self, client: &mut ForwardClient, pdata: &OtapPdata) -> Result<(), ForwardFailure> {
         let result = self.forward_records(client, pdata).await;
         match result {
@@ -322,11 +350,20 @@ impl ArrowFlightExporter {
     }
 
     async fn forward_records(&mut self, client: &mut ForwardClient, pdata: &OtapPdata) -> Result<(), ForwardFailure> {
+        self.releases.clear();
         let (_, payload) = pdata.clone().into_parts();
         let Ok(records) = payload.into_pdata_arrow() else {
             return Err(ExportFailure::Permanent("arrow_flight exporter requires Arrowcol pdata".to_owned()).into());
         };
         let decoded = decode_record_set(*records).map_err(ExportFailure::Envelope)?;
+        self.releases = decoded
+            .iter()
+            .filter_map(|batch| {
+                let rows = u64::try_from(batch.batch.num_rows()).unwrap_or(u64::MAX);
+                let bytes = arrow_deltalake::record_batch_logical_bytes(&batch.batch).unwrap_or(0);
+                BacklogRelease::for_admitted(&self.metrics, &batch.envelope, rows, bytes)
+            })
+            .collect();
         if let Some(auth) = self.auth.as_mut() {
             auth.ensure(SystemTime::now()).await.map_err(token_failure)?;
         }
@@ -596,8 +633,7 @@ impl exporter::Exporter<OtapPdata> for ArrowFlightExporter {
         loop {
             match inbox.recv().await? {
                 Message::PData(pdata) => {
-                    let result = self.forward(&mut client, &pdata).await;
-                    let result = self.observe(result, Instant::now());
+                    let result = self.export(&mut client, &pdata, Instant::now()).await;
                     complete_publication(&effect_handler, pdata, result).await?;
                 }
                 Message::Control(NodeControlMsg::Shutdown { .. }) => break,
@@ -672,7 +708,7 @@ mod tests {
     use crate::metrics::RuntimeMetrics;
     use crate::receiver::tests::{CaptureSender, ready_collector};
     use crate::receiver::{DfeAdmission, PdataSender, allow_all_authenticator};
-    use crate::routing::StoreLeaseResolver;
+    use crate::routing::{LeaseResolver, StoreLeaseResolver};
 
     struct Downstream {
         endpoint: String,
@@ -850,7 +886,15 @@ mod tests {
                     inner: service.into_tonic_service(),
                     gate,
                 })
-                .serve_with_incoming(TcpListenerStream::new(listener)),
+                // Like a receiver with `tcp_nodelay: true`; Nagle plus delayed ACKs stall each Linux loopback DoPut.
+                .serve_with_incoming(tokio_stream::StreamExt::map(
+                    TcpListenerStream::new(listener),
+                    |stream| {
+                        let stream = stream?;
+                        stream.set_nodelay(true)?;
+                        Ok::<_, std::io::Error>(stream)
+                    },
+                )),
         ));
         Ok(Downstream {
             endpoint,
@@ -874,6 +918,16 @@ mod tests {
     }
 
     fn pdata(table: &TableIdentity, schema: &Arc<arrow_schema::Schema>, ids: Vec<i64>) -> Result<OtapPdata> {
+        pdata_held_by(table, schema, ids, CollectorInstanceId::new())
+    }
+
+    /// Like [`pdata`], attributed to `holder`, the process whose receiver admitted the batch.
+    fn pdata_held_by(
+        table: &TableIdentity,
+        schema: &Arc<arrow_schema::Schema>,
+        ids: Vec<i64>,
+        holder: CollectorInstanceId,
+    ) -> Result<OtapPdata> {
         let bodies = ids.iter().map(|id| Some(format!("row-{id}"))).collect::<Vec<_>>();
         let batch = RecordBatch::try_new(
             Arc::clone(schema),
@@ -889,7 +943,7 @@ mod tests {
             source_schema_version: SchemaVersion::FIRST,
             target_schema_version: SchemaVersion::FIRST,
             lease_id: LeaseId::new(),
-            holder_instance_id: CollectorInstanceId::new(),
+            holder_instance_id: holder,
             fencing_token: FencingToken::new(1)?,
             instance_key: "dfe-flight-upstream".to_owned(),
         };
@@ -1562,5 +1616,158 @@ mod tests {
         ] {
             assert!(lines[0].contains(expected), "missing {expected}: {}", lines[0]);
         }
+    }
+
+    /// Logical bytes the receiver records when the durable buffer acknowledges `pdata`.
+    fn admitted_bytes(pdata: &OtapPdata) -> Result<u64> {
+        let (_, payload) = pdata.clone().into_parts();
+        let records = payload
+            .into_pdata_arrow()
+            .map_err(|_| anyhow::anyhow!("not Arrowcol pdata"))?;
+        decode_record_set(*records)?
+            .iter()
+            .map(|decoded| arrow_deltalake::record_batch_logical_bytes(&decoded.batch))
+            .sum()
+    }
+
+    /// Scenario: a standalone collector with native Quiver admits more batches than the default
+    /// `registration.buffered_batches_limit` (4,096) and forwards them through arrow_flight, as a long-running
+    /// collector does over days.
+    /// Guarantees: over the limit the collector stops accepting deliveries, so a standalone claim fails before
+    /// admission as `Unavailable: routing lease could not be verified` and the routing error kind is logged. Each
+    /// delivered or permanently refused batch then releases its backlog while a transient failure keeps it, so the
+    /// backlog returns to zero, deliveries are accepted again, and both a new-table claim and an expired-lease
+    /// reclaim succeed.
+    #[tokio::test]
+    async fn forwarded_batches_release_the_durable_backlog() -> Result<()> {
+        const BATCHES_LIMIT: u64 = 4_096;
+        const EXTRA: u64 = 104;
+        let (table, schema) =
+            upstream_table("CREATE TABLE chain.backlog.events (id BIGINT NOT NULL, body STRING) USING DELTA").await?;
+        let downstream = downstream(true).await?;
+        let routing = Arc::new(MemoryRoutingStore::default());
+        let instance_id = CollectorInstanceId::new();
+        ready_collector(&routing, instance_id).await?;
+        let metrics = Arc::new(RuntimeMetrics::new(instance_id));
+        metrics
+            .configure_admission("standalone-backlog", true)
+            .map_err(anyhow::Error::msg)?;
+        metrics.configure_receiver(10, 1 << 36, 512 * 1_024 * 1_024, 10_000_000, BATCHES_LIMIT, 2);
+        let backlog = |metrics: &RuntimeMetrics| -> Result<(u64, bool)> {
+            let pressure = metrics.pressure().map_err(anyhow::Error::msg)?;
+            let batches = serde_json::to_value(&pressure)?["native_quiver_buffered_batches"]
+                .as_u64()
+                .ok_or_else(|| anyhow::anyhow!("native Quiver backlog is not reported"))?;
+            Ok((batches, pressure.rich.accepting_deliveries))
+        };
+        let batches = (0..i64::try_from(BATCHES_LIMIT + EXTRA)?)
+            .map(|id| pdata_held_by(&table, &schema, vec![id], instance_id))
+            .collect::<Result<Vec<_>>>()?;
+        for batch in &batches {
+            metrics.durable_backlog_admitted(&table, 1, admitted_bytes(batch)?);
+        }
+        assert_eq!(backlog(&metrics)?, (BATCHES_LIMIT + EXTRA, false));
+
+        let ttl = Duration::from_millis(400);
+        let resolver =
+            StoreLeaseResolver::new(Arc::clone(&routing) as Arc<dyn RoutingStore>, instance_id).claiming(ttl);
+        let fresh = TableIdentity::new(
+            arrowcol_protocol::CatalogName::new("chain")?,
+            arrowcol_protocol::SchemaName::new("backlog")?,
+            arrowcol_protocol::TableName::new("fresh")?,
+        );
+        metrics
+            .publish_pressure(routing.as_ref())
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let (logs, guard) = capture_warnings();
+        for _ in 0..2 {
+            let error = resolver
+                .resolve(&fresh)
+                .await
+                .expect_err("collector is not accepting deliveries");
+            assert_eq!(
+                (error.code(), error.grpc_code(), error.public_message()),
+                (
+                    arrowcol_protocol::ErrorCode::PoolUnavailable,
+                    tonic::Code::Unavailable,
+                    "routing lease could not be verified"
+                )
+            );
+        }
+        drop(guard);
+        let lines = logs.lines();
+        assert_eq!(lines.len(), 1, "repeated failures are rate-limited: {lines:?}");
+        for expected in [
+            "operation=\"claim_lease\"",
+            "error_kind=PoolUnavailable",
+            "table=chain.backlog.fresh",
+        ] {
+            assert!(lines[0].contains(expected), "missing {expected}: {}", lines[0]);
+        }
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+        let (unreachable, mut unreachable_client) = exporter(&format!("http://127.0.0.1:{port}"))?;
+        let failure = unreachable
+            .with_metrics(Arc::clone(&metrics))
+            .export(&mut unreachable_client, &batches[0], Instant::now())
+            .await
+            .expect_err("downstream is unreachable");
+        assert!(!failure.permanent(), "{failure}");
+        assert_eq!(
+            backlog(&metrics)?.0,
+            BATCHES_LIMIT + EXTRA,
+            "a transient failure keeps the batch in the backlog"
+        );
+
+        let (exporter, mut client) = exporter(&downstream.endpoint)?;
+        let mut exporter = exporter.with_metrics(Arc::clone(&metrics));
+        let unknown = TableIdentity::new(
+            arrowcol_protocol::CatalogName::new("chain")?,
+            arrowcol_protocol::SchemaName::new("unknown")?,
+            arrowcol_protocol::TableName::new("events")?,
+        );
+        let refused = pdata_held_by(&unknown, &schema, vec![0], instance_id)?;
+        metrics.durable_backlog_admitted(&unknown, 1, admitted_bytes(&refused)?);
+        let failure = exporter
+            .export(&mut client, &refused, Instant::now())
+            .await
+            .expect_err("unknown table");
+        assert!(failure.permanent(), "{failure}");
+        assert_eq!(
+            backlog(&metrics)?.0,
+            BATCHES_LIMIT + EXTRA,
+            "a permanent refusal releases the batch"
+        );
+        for batch in &batches {
+            exporter
+                .export(&mut client, batch, Instant::now())
+                .await
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        }
+        assert_eq!(delivered_rows(&downstream), batches.len());
+        assert_eq!(backlog(&metrics)?, (0, true));
+
+        metrics
+            .publish_pressure(routing.as_ref())
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let resolve = |table: TableIdentity| {
+            let resolver = &resolver;
+            async move {
+                resolver
+                    .resolve(&table)
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error.public_message().to_owned()))
+            }
+        };
+        let claimed = resolve(fresh.clone()).await?;
+        assert_eq!(claimed.holder_instance_id, instance_id);
+        resolve(table.clone()).await?;
+        tokio::time::sleep(ttl + Duration::from_millis(100)).await;
+        let reclaimed = resolve(fresh).await?;
+        assert_ne!(reclaimed.lease_id, claimed.lease_id, "the expired lease is reclaimed");
+        assert!(reclaimed.fencing_epoch.get() > claimed.fencing_epoch.get());
+        Ok(())
     }
 }

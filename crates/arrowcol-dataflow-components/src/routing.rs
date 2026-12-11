@@ -8,7 +8,7 @@ use arrowcol_flight::{RuntimeError, RuntimeResult};
 use arrowcol_protocol::{
     CollectorInstanceId, ErrorCode, FencingToken, ImplementationPool, LeaseId, TableIdentity, UnixMillis,
 };
-use arrowcol_routing::{LeaseClaim, LeaseKey, LeaseState, RoutingLease, RoutingStore};
+use arrowcol_routing::{LeaseClaim, LeaseKey, LeaseRenewal, LeaseState, RoutingError, RoutingLease, RoutingStore};
 use async_trait::async_trait;
 use tonic::Code;
 
@@ -18,6 +18,8 @@ use crate::envelope::ArrowcolBatchEnvelope;
 /// How long an authoritative lease observed before staging is reused.
 pub(crate) const LEASE_VIEW_TTL: Duration = Duration::from_secs(1);
 const MAX_CACHED_LEASES: usize = 1_024;
+/// Minimum spacing between warnings while lease verification keeps failing.
+const LEASE_WARN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Resolves authoritative table ownership before a Flight stream is admitted.
 #[async_trait]
@@ -31,6 +33,14 @@ pub struct StoreLeaseResolver {
     store: Arc<dyn RoutingStore>,
     instance_id: CollectorInstanceId,
     claim_ttl: Option<Duration>,
+    warnings: Mutex<LeaseWarnings>,
+}
+
+/// Rate-limits lease-verification warnings so a persistent failure logs once per interval with a suppressed count.
+#[derive(Default)]
+struct LeaseWarnings {
+    last: Option<Instant>,
+    suppressed: u64,
 }
 
 impl StoreLeaseResolver {
@@ -41,11 +51,13 @@ impl StoreLeaseResolver {
             store,
             instance_id,
             claim_ttl: None,
+            warnings: Mutex::default(),
         }
     }
 
     /// Claims an absent or expired table lease for this collector instead of
-    /// rejecting the stream, as a standalone collector owns all of its tables.
+    /// rejecting the stream, as a standalone collector owns all of its tables,
+    /// and renews a held lease once half of `ttl` has elapsed.
     #[must_use]
     pub fn claiming(mut self, ttl: Duration) -> Self {
         self.claim_ttl = Some(ttl);
@@ -56,30 +68,96 @@ impl StoreLeaseResolver {
         lease.holder_instance_id == self.instance_id && lease.state == LeaseState::Active && lease.is_routable_at(now)
     }
 
-    async fn claim(&self, key: LeaseKey, ttl: Duration, now: UnixMillis) -> RuntimeResult<RoutingLease> {
+    fn expiry(now: UnixMillis, ttl: Duration) -> RuntimeResult<UnixMillis> {
         let ttl = u64::try_from(ttl.as_millis()).map_err(|_| RuntimeError::internal())?;
-        let expires = now
-            .get()
+        now.get()
             .checked_add(ttl)
             .and_then(|expires| UnixMillis::new(expires).ok())
-            .ok_or_else(RuntimeError::internal)?;
+            .ok_or_else(RuntimeError::internal)
+    }
+
+    async fn claim(&self, key: LeaseKey, ttl: Duration, now: UnixMillis) -> RuntimeResult<RoutingLease> {
+        let table = key.table.clone();
         let lease = self
             .store
             .claim_lease(&LeaseClaim {
                 key,
                 candidate_instance_id: self.instance_id,
                 now_unix_ms: now,
-                expires_at_unix_ms: expires,
+                expires_at_unix_ms: Self::expiry(now, ttl)?,
                 minimum_snapshot_at_unix_ms: UnixMillis::new(0).map_err(|_| RuntimeError::internal())?,
                 distinct_table_owners: false,
             })
             .await
-            .map_err(|_| unverified())?;
+            .map_err(|error| self.unverified("claim_lease", &table, &error))?;
         if self.owns(&lease, now) {
             Ok(lease)
         } else {
             Err(fenced())
         }
+    }
+
+    /// Extends a held standalone lease once half of `ttl` has elapsed, so an active table never has to reclaim it.
+    /// A lost compare-and-set or store error keeps the current lease, which is still valid.
+    async fn renew_if_due(&self, lease: &RoutingLease, ttl: Duration, now: UnixMillis) -> RoutingLease {
+        let remaining = lease.expires_at_unix_ms.get().saturating_sub(now.get());
+        let half = u64::try_from((ttl / 2).as_millis()).unwrap_or(u64::MAX);
+        if remaining > half {
+            return lease.clone();
+        }
+        let Ok(expires_at_unix_ms) = Self::expiry(now, ttl) else {
+            return lease.clone();
+        };
+        match self
+            .store
+            .renew_lease(&LeaseRenewal {
+                key: lease.key.clone(),
+                expected_version: lease.lease_version,
+                now_unix_ms: now,
+                expires_at_unix_ms,
+            })
+            .await
+        {
+            Ok(renewed) if self.owns(&renewed, now) => renewed,
+            Ok(_) => lease.clone(),
+            Err(error) => {
+                tracing::debug!(
+                    table = %lease.key.table,
+                    error_kind = ?error.kind(),
+                    "standalone routing lease renewal did not apply; the current lease stays in use"
+                );
+                lease.clone()
+            }
+        }
+    }
+
+    /// Maps a routing-store failure to the public retryable status and logs its kind, rate-limited.
+    fn unverified(&self, operation: &'static str, table: &TableIdentity, error: &RoutingError) -> RuntimeError {
+        let now = Instant::now();
+        let suppressed = {
+            let mut warnings = self.warnings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if warnings
+                .last
+                .is_some_and(|last| now.saturating_duration_since(last) < LEASE_WARN_INTERVAL)
+            {
+                warnings.suppressed = warnings.suppressed.saturating_add(1);
+                None
+            } else {
+                warnings.last = Some(now);
+                Some(std::mem::take(&mut warnings.suppressed))
+            }
+        };
+        if let Some(suppressed) = suppressed {
+            // The kind is a fixed label; store messages can carry driver text, so they are not logged.
+            tracing::warn!(
+                operation,
+                table = %table,
+                error_kind = ?error.kind(),
+                suppressed_failures = suppressed,
+                "routing lease could not be verified; the stream was rejected as Unavailable"
+            );
+        }
+        unverified()
     }
 }
 
@@ -103,10 +181,15 @@ fn fenced() -> RuntimeError {
 impl LeaseResolver for StoreLeaseResolver {
     async fn resolve(&self, table: &TableIdentity) -> RuntimeResult<RoutingLease> {
         let now = now_unix_millis().map_err(|_| RuntimeError::internal())?;
-        let view = self.store.load_view(now).await.map_err(|_| unverified())?;
+        let view = self
+            .store
+            .load_view(now)
+            .await
+            .map_err(|error| self.unverified("load_view", table, &error))?;
         let key = LeaseKey::new(ImplementationPool::Dataflow, table.clone());
         match (view.leases.get(&key), self.claim_ttl) {
-            (Some(lease), _) if self.owns(lease, now) => Ok(lease.clone()),
+            (Some(lease), Some(ttl)) if self.owns(lease, now) => Ok(self.renew_if_due(lease, ttl, now).await),
+            (Some(lease), None) if self.owns(lease, now) => Ok(lease.clone()),
             (_, Some(ttl)) => self.claim(key, ttl, now).await,
             _ => Err(fenced()),
         }
@@ -534,6 +617,29 @@ mod tests {
         let resolver = StoreLeaseResolver::new(store as Arc<dyn RoutingStore>, CollectorInstanceId::new());
         let error = resolver.resolve(&table()).await.expect_err("fenced");
         assert_eq!(error.code(), ErrorCode::LeaseFenced);
+    }
+
+    /// Scenario: A standalone collector keeps streaming to a table whose lease has passed half of its lifetime.
+    /// Guarantees: The resolver renews the same lease in place, keeping its id and fencing epoch, so an active
+    /// table never has to reclaim it; a lease with more than half its lifetime left is returned unchanged.
+    #[tokio::test]
+    async fn standalone_resolver_renews_a_held_lease_before_expiry() {
+        let owner = CollectorInstanceId::new();
+        let (store, held) = leased_store(owner).await;
+        let resolver =
+            StoreLeaseResolver::new(store as Arc<dyn RoutingStore>, owner).claiming(Duration::from_secs(200));
+        let renewed = resolver.resolve(&table()).await.expect("renewed");
+        assert_eq!(
+            (renewed.lease_id, renewed.fencing_epoch),
+            (held.lease_id, held.fencing_epoch)
+        );
+        assert!(renewed.lease_version > held.lease_version);
+        assert!(renewed.expires_at_unix_ms.get() >= held.expires_at_unix_ms.get() + 100_000);
+        let current = resolver.resolve(&table()).await.expect("current");
+        assert_eq!(
+            current.lease_version, renewed.lease_version,
+            "renewal waits for half the TTL"
+        );
     }
 
     /// Scenario: Routing ownership changes before a Delta publication boundary.

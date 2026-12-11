@@ -377,14 +377,7 @@ impl DeltaBackend {
     /// Batches replayed from a predecessor process lifetime never entered this
     /// process's backlog, so they are counted only by the replay metrics.
     fn backlog_release(&self, envelope: &ArrowcolBatchEnvelope, rows: u64, bytes: u64) -> Option<BacklogRelease> {
-        (self.metrics.native_quiver_enabled() && envelope.holder_instance_id == self.metrics.instance_id()).then(|| {
-            BacklogRelease {
-                metrics: Arc::clone(&self.metrics),
-                table: envelope.table.clone(),
-                rows,
-                bytes,
-            }
-        })
+        BacklogRelease::for_admitted(&self.metrics, envelope, rows, bytes)
     }
 
     /// Binds the envelope to the authoritative lease held by this process, then stages it.
@@ -576,7 +569,11 @@ impl PendingDelta {
 }
 
 /// Durable-backlog accounting for one batch admitted by this process.
-struct BacklogRelease {
+///
+/// Every exporter that consumes durable-buffer output must settle each admitted batch once its outcome is final;
+/// otherwise the backlog only grows, eventually exceeds `registration.buffered_*_limit`, and standalone lease
+/// claims fail because the collector reports that it is not accepting deliveries.
+pub(crate) struct BacklogRelease {
     metrics: Arc<RuntimeMetrics>,
     table: arrowcol_protocol::TableIdentity,
     rows: u64,
@@ -584,10 +581,28 @@ struct BacklogRelease {
 }
 
 impl BacklogRelease {
+    /// Returns the release for a batch this process admitted under native Quiver.
+    ///
+    /// Batches replayed from a predecessor process lifetime never entered this
+    /// process's backlog, so they are counted only by the replay metrics.
+    pub(crate) fn for_admitted(
+        metrics: &Arc<RuntimeMetrics>,
+        envelope: &ArrowcolBatchEnvelope,
+        rows: u64,
+        bytes: u64,
+    ) -> Option<Self> {
+        (metrics.native_quiver_enabled() && envelope.holder_instance_id == metrics.instance_id()).then(|| Self {
+            metrics: Arc::clone(metrics),
+            table: envelope.table.clone(),
+            rows,
+            bytes,
+        })
+    }
+
     /// Releases the batch once its outcome is final: published, or refused
     /// permanently so the durable buffer drops it. Transient failures keep it
     /// in the backlog because the durable buffer retries the batch.
-    fn settle(self, outcome: Result<(), &ExportFailure>) {
+    pub(crate) fn settle(self, outcome: Result<(), &ExportFailure>) {
         if outcome.is_ok() || outcome.is_err_and(ExportFailure::permanent) {
             self.metrics
                 .durable_backlog_released(&self.table, self.rows, self.bytes);

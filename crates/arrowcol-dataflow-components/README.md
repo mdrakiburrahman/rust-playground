@@ -198,7 +198,10 @@ for the old owner to empty before a new owner publishes.
 With durable admission, global and per-table buffered bytes, rows, and
 batches also include the durable backlog: batches the durable buffer
 acknowledged to this process's receiver that the exporter has not yet
-published or refused permanently. The exporter releases only batches whose
+published or refused permanently. Both `exporter:arrow_deltalake` and
+`exporter:arrow_flight` release a batch once its outcome is final (delivered
+or permanently refused); a transient failure keeps it because the durable
+buffer retries it. The exporter releases only batches whose
 envelope names this process as the admitting holder; predecessor replays are
 counted by `arrowcol_dataflow_replayed_batches_total` instead. The backlog
 uses signed per-table counters that re-anchor at zero when a table's backlog
@@ -249,6 +252,12 @@ runs three middles into one gateway.
 `routing: { type: standalone }` on the receiver and Delta exporter makes a
 collector claim its own table leases in memory, without a router or control
 plane. Use it only for a single collector that owns every table it receives.
+
+| Standalone lease | Contract |
+| --- | --- |
+| Claim | The first stream for a table claims a 24h lease; an expired lease is reclaimed on the next stream. Both require the collector's published pressure to be accepting deliveries. |
+| Renewal | A stream that finds its lease past half of its lifetime renews it in place, keeping the lease id and fencing epoch; a lost renewal keeps the still-valid lease. |
+| Failure | A claim or routing-store failure rejects `DoPut` before admission with `Unavailable: routing lease could not be verified` and logs `routing lease could not be verified` at `warn` with `operation`, `table`, `error_kind` and `suppressed_failures`, at most once per 60s. `error_kind=PoolUnavailable` on `claim_lease` means the collector is not accepting deliveries, typically because buffered bytes, rows or batches exceed `registration.buffered_*_limit`. |
 
 ## Public integration APIs
 
