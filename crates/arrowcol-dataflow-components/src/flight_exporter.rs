@@ -10,7 +10,7 @@ use arrow_flight::error::FlightError;
 use arrow_flight::flight_descriptor::DescriptorType;
 use arrow_flight::flight_service_client::FlightServiceClient;
 use arrow_flight::sql::{CommandStatementUpdate, ProstMessageExt};
-use arrow_flight::{FlightData, FlightDescriptor};
+use arrow_flight::{FlightData, FlightDescriptor, PutResult};
 use arrowcol_catalog::SchemaVersion;
 use arrowcol_flight::{DdlCompletionMetadata, PutResultMetadata, decode_ddl_completion_metadata};
 use arrowcol_protocol::{
@@ -22,11 +22,14 @@ use futures::{TryStreamExt, stream};
 use linkme::distributed_slice;
 use otel_arrow_dfe_config::node::NodeUserConfig;
 use otel_arrow_dfe_engine::ExporterFactory;
+use otel_arrow_dfe_engine::capability::auth::BearerToken;
+use otel_arrow_dfe_engine::capability::registry::Capabilities;
 use otel_arrow_dfe_engine::config::ExporterConfig;
 use otel_arrow_dfe_engine::context::PipelineContext;
 use otel_arrow_dfe_engine::control::NodeControlMsg;
 use otel_arrow_dfe_engine::error::Error;
 use otel_arrow_dfe_engine::exporter::ExporterWrapper;
+use otel_arrow_dfe_engine::local::capability::auth::bearer_token_provider::BearerTokenProvider;
 use otel_arrow_dfe_engine::local::exporter;
 use otel_arrow_dfe_engine::message::{ExporterInbox, Message};
 use otel_arrow_dfe_engine::node::NodeId;
@@ -37,11 +40,20 @@ use prost::Message as _;
 use serde::Deserialize;
 use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
-use tonic::{Code, Request, Status};
+use tonic::{Code, Request, Response, Status, Streaming};
 
 use crate::config::{config_error, parse_config};
 use crate::envelope::{ArrowcolBatchEnvelope, decode_record_set};
 use crate::exporter::{ExportFailure, complete_publication};
+
+#[path = "sender_auth.rs"]
+mod sender_auth;
+use sender_auth::SenderAuth;
+pub use sender_auth::SenderAuthConfig;
+
+#[cfg(test)]
+#[path = "sender_auth_tests.rs"]
+mod sender_auth_tests;
 
 /// DFE URN for forwarding Arrowcol batches to a downstream Arrow Flight collector.
 pub const ARROW_FLIGHT_EXPORTER_URN: &str = "urn:otel:exporter:arrow_flight";
@@ -65,6 +77,9 @@ pub struct FlightExporterConfig {
     /// Replay local DDL (legacy default), or only admit already-registered contracts from a shared authority.
     #[serde(default)]
     pub registration: ForwardRegistration,
+    /// Omit for unauthenticated compatibility; bearer mode requires a bound token provider.
+    #[serde(default)]
+    pub auth: Option<SenderAuthConfig>,
 }
 
 /// How the downstream collector obtains its contract.
@@ -94,6 +109,9 @@ impl FlightExporterConfig {
             .map_err(|error| format!("invalid arrow_flight exporter endpoint: {error}"))?
             .connect_timeout(self.timeout)
             .timeout(self.timeout);
+        if let Some(auth) = &self.auth {
+            auth.validate_endpoint(&endpoint)?;
+        }
         match endpoint.uri().scheme_str() {
             Some("http") => Ok(endpoint),
             Some("https") => endpoint
@@ -238,11 +256,78 @@ pub struct ArrowFlightExporter {
     registration: ForwardRegistration,
     downstream_versions: HashMap<(TableIdentity, SchemaVersion), SchemaVersion>,
     warnings: FailureWarnings,
+    auth: Option<SenderAuth>,
 }
 
 impl ArrowFlightExporter {
-    fn new(config: &FlightExporterConfig) -> Result<Self, String> {
-        Ok(Self::with_endpoint(config, config.endpoint()?))
+    fn new(config: &FlightExporterConfig, capabilities: &Capabilities) -> Result<Self, String> {
+        let mut exporter = Self::with_endpoint(config, config.endpoint()?);
+        exporter.auth = SenderAuth::from_capabilities(config.auth.as_ref(), capabilities)?;
+        Ok(exporter)
+    }
+
+    /// Builds a sender with an explicitly supplied provider, including synthetic token-file providers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid transport settings or missing bearer configuration.
+    pub fn with_token_provider(
+        config: &FlightExporterConfig,
+        provider: Box<dyn BearerTokenProvider>,
+    ) -> Result<Self, String> {
+        if config.auth.is_none() {
+            return Err("an explicit token provider requires bearer authentication".to_owned());
+        }
+        let mut exporter = Self::with_endpoint(config, config.endpoint()?);
+        exporter.auth = Some(SenderAuth::new(provider));
+        Ok(exporter)
+    }
+
+    /// Sends one batch for an already registered contract and validates its final admission.
+    ///
+    /// This does not replay DDL or retry a response whose admission is uncertain.
+    ///
+    /// # Errors
+    ///
+    /// Returns a sanitized error if authentication, transport, or acknowledgement validation fails.
+    pub async fn send_batch(
+        &self,
+        table: &TableIdentity,
+        version: SchemaVersion,
+        batch: RecordBatch,
+    ) -> Result<(), String> {
+        let mut client = FlightServiceClient::new(self.endpoint.connect_lazy());
+        self.put(&mut client, table, version, batch)
+            .await
+            .map_err(|failure| failure.to_string())
+    }
+
+    /// Explicitly registers DDL through the authenticated sender and returns its confirmed schema version.
+    ///
+    /// This changes the downstream catalog independently of automatic replay configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for authentication/transport failures or a completion that does not match the contract.
+    pub async fn register_ddl(
+        &self,
+        table: &TableIdentity,
+        ddl: &str,
+        fingerprint: SchemaFingerprint,
+    ) -> Result<SchemaVersion, String> {
+        let mut client = FlightServiceClient::new(self.endpoint.connect_lazy());
+        let completion = self
+            .register(&mut client, table, ddl, fingerprint)
+            .await
+            .map_err(|failure| failure.to_string())?;
+        if completion.catalog() != table.catalog().as_str()
+            || completion.schema() != table.schema().as_str()
+            || completion.table() != table.table().as_str()
+            || completion.schema_fingerprint() != fingerprint
+        {
+            return Err("downstream DDL acknowledgement did not match the requested contract".to_owned());
+        }
+        Ok(completion.schema_version())
     }
 
     fn with_endpoint(config: &FlightExporterConfig, endpoint: Endpoint) -> Self {
@@ -252,6 +337,7 @@ impl ArrowFlightExporter {
             timeout: config.timeout,
             registration: config.registration,
             downstream_versions: HashMap::new(),
+            auth: None,
         }
     }
 
@@ -347,13 +433,11 @@ impl ArrowFlightExporter {
             cmd: command.as_any().encode_to_vec().into(),
             path: Vec::new(),
         };
-        let mut request = Request::new(stream::iter(vec![FlightData {
+        let encoded = vec![FlightData {
             flight_descriptor: Some(descriptor),
             ..FlightData::default()
-        }]));
-        insert_ingest_metadata(&mut request, table, fingerprint)?;
-        request.set_timeout(self.timeout);
-        let response = client.do_put(request).await.map_err(status_failure)?;
+        }];
+        let response = self.do_put(client, encoded, table, fingerprint).await?;
         let completion = decode_ddl_completion_metadata(response.metadata())
             .map_err(|error| ExportFailure::Transient(error.to_string()))?;
         let mut results = response.into_inner();
@@ -388,10 +472,10 @@ impl ArrowFlightExporter {
             .try_collect::<Vec<_>>()
             .await
             .map_err(|error| ExportFailure::Permanent(error.to_string()))?;
-        let mut request = Request::new(stream::iter(encoded));
-        insert_ingest_metadata(&mut request, table, expected_fingerprint)?;
-        request.set_timeout(self.timeout);
-        let mut results = client.do_put(request).await.map_err(status_failure)?.into_inner();
+        let mut results = self
+            .do_put(client, encoded, table, expected_fingerprint)
+            .await?
+            .into_inner();
         let mut admitted = false;
         while let Some(result) = results.message().await.map_err(status_failure)? {
             if admitted {
@@ -437,6 +521,68 @@ impl ArrowFlightExporter {
             Err(ExportFailure::Transient("downstream Flight DoPut completed without an admission".to_owned()).into())
         }
     }
+
+    async fn do_put(
+        &self,
+        client: &mut FlightServiceClient<Channel>,
+        encoded: Vec<FlightData>,
+        table: &TableIdentity,
+        fingerprint: SchemaFingerprint,
+    ) -> Result<Response<Streaming<PutResult>>, ForwardFailure> {
+        let deadline = tokio::time::Instant::now()
+            .checked_add(self.timeout)
+            .ok_or_else(|| ExportFailure::Permanent("arrow_flight request timeout is too large".to_owned()))?;
+        let remaining = |rejected: bool| {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                let code = if rejected {
+                    Code::Unauthenticated
+                } else {
+                    Code::DeadlineExceeded
+                };
+                Err(status_failure(Status::new(code, "request budget exhausted")))
+            } else {
+                Ok(remaining)
+            }
+        };
+        let mut rejected_token: Option<BearerToken> = None;
+        loop {
+            let mut request = Request::new(stream::iter(encoded.clone()));
+            insert_ingest_metadata(&mut request, table, fingerprint)?;
+            let token = if let Some(auth) = &self.auth {
+                let token = match auth.attach(&mut request, remaining(rejected_token.is_some())?).await {
+                    Ok(token) => token,
+                    Err(_) if rejected_token.is_some() => {
+                        return Err(status_failure(Status::unauthenticated("no replacement credential")));
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                if rejected_token
+                    .as_ref()
+                    .is_some_and(|rejected| rejected.expose_token() == token.expose_token())
+                {
+                    return Err(status_failure(Status::unauthenticated("credential unchanged")));
+                }
+                Some(token)
+            } else {
+                None
+            };
+            request.set_timeout(remaining(rejected_token.is_some())?);
+            let response = tokio::time::timeout_at(deadline, client.do_put(request))
+                .await
+                .map_err(|_| status_failure(Status::deadline_exceeded("request budget exhausted")))?;
+            match response {
+                // Authentication rejection precedes admission. Once response headers arrive, all stream
+                // failures belong to the caller's acknowledgement path and must never enter this retry.
+                Err(status)
+                    if token.is_some() && rejected_token.is_none() && status.code() == Code::Unauthenticated =>
+                {
+                    rejected_token = token;
+                }
+                result => return result.map_err(status_failure),
+            }
+        }
+    }
 }
 
 fn insert_ingest_metadata<T>(
@@ -465,7 +611,7 @@ fn status_failure(status: Status) -> ForwardFailure {
     } else {
         FailureOrigin::Rpc
     };
-    let message = format!("downstream Flight {:?}: {}", code, status.message());
+    let message = format!("downstream Flight {code:?}");
     let failure = match code {
         Code::InvalidArgument | Code::PermissionDenied | Code::Unauthenticated | Code::Unimplemented => {
             ExportFailure::Permanent(message)
@@ -512,10 +658,10 @@ fn create_exporter(
     node: NodeId,
     node_config: Arc<NodeUserConfig>,
     exporter_config: &ExporterConfig,
-    _capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities,
+    capabilities: &Capabilities,
 ) -> Result<ExporterWrapper<OtapPdata>, otel_arrow_dfe_config::error::Error> {
     let config: FlightExporterConfig = parse_config(&node_config.config)?;
-    let exporter = ArrowFlightExporter::new(&config).map_err(config_error)?;
+    let exporter = ArrowFlightExporter::new(&config, capabilities).map_err(config_error)?;
     Ok(ExporterWrapper::local(exporter, node, node_config, exporter_config))
 }
 
@@ -693,8 +839,9 @@ mod tests {
             endpoint: endpoint.to_owned(),
             timeout: Duration::from_secs(10),
             registration: ForwardRegistration::ReplayDdl,
+            auth: None,
         };
-        let exporter = ArrowFlightExporter::new(&config).map_err(anyhow::Error::msg)?;
+        let exporter = ArrowFlightExporter::new(&config, &Capabilities::empty()).map_err(anyhow::Error::msg)?;
         let client = FlightServiceClient::new(exporter.endpoint.connect_lazy());
         Ok((exporter, client))
     }
@@ -844,6 +991,39 @@ mod tests {
         let lines = logs.lines();
         assert_eq!(lines.len(), 3, "{lines:?}");
         assert!(lines[2].contains("consecutive_failures=1"), "{}", lines[2]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicit_ddl_registration_returns_version_before_batch_admission() -> Result<()> {
+        let ddl = "CREATE TABLE chain.explicit.events (id BIGINT NOT NULL, body STRING) USING DELTA";
+        let (table, schema) = upstream_table(ddl).await?;
+        let downstream = downstream(true).await?;
+        let (sender, _) = exporter(&downstream.endpoint)?;
+        let fingerprint = fingerprint_schema(schema.as_ref());
+        let version = sender
+            .register_ddl(&table, ddl, fingerprint)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(version, SchemaVersion::FIRST);
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("synthetic")])) as ArrayRef,
+            ],
+        )?;
+        sender
+            .send_batch(&table, version, batch)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(downstream.sender.sent.lock().expect("capture lock").len(), 1);
+        assert!(
+            sender
+                .register_ddl(&table, ddl, fingerprint_schema(&arrow_schema::Schema::empty()))
+                .await
+                .is_err()
+        );
         Ok(())
     }
 
@@ -1005,6 +1185,7 @@ mod tests {
                 endpoint: downstream.endpoint.clone(),
                 timeout: Duration::from_secs(10),
                 registration: ForwardRegistration::ReplayDdl,
+                auth: None,
             };
             let endpoint = config
                 .build_endpoint(|| {

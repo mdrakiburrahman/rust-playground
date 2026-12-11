@@ -9,7 +9,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for config in config.yaml config.smoke.yaml config.quiver.yaml config.smoke-quiver.yaml; do
+for config in config.yaml config.smoke.yaml config.quiver.yaml config.smoke-quiver.yaml config.auth-smoke.yaml; do
   docker run --rm --platform linux/amd64 "$image" \
     --validate-and-exit \
     --config "/etc/arrowcol-dataflow-rust/$config"
@@ -17,7 +17,7 @@ done
 
 docker run --rm --platform linux/amd64 --entrypoint /bin/sh "$image" -eu -c '
   test "$(id -u)" -eq 10001
-  for config in config.yaml config.smoke.yaml config.quiver.yaml config.smoke-quiver.yaml; do
+  for config in config.yaml config.smoke.yaml config.quiver.yaml config.smoke-quiver.yaml config.auth-smoke.yaml; do
     test ! -w "/etc/arrowcol-dataflow-rust/$config"
   done
   test -w /onelake

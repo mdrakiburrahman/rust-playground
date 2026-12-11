@@ -47,6 +47,25 @@ public sealed class WindowsLocalRuntimeTests
     }
 
     [Fact]
+    public void ProviderEnvironmentSurvivesCollectorEnvironmentIsolation()
+    {
+        var environment = new Dictionary<string, string?>
+        {
+            ["IDENTITY_ENDPOINT"] = "http://127.0.0.1:40342/token",
+            ["IMDS_ENDPOINT"] = "http://127.0.0.1:40342",
+            ["ProgramData"] = @"C:\ProgramData",
+            ["ARROWCOL_DELTA_ROOT"] = "inherited",
+        };
+        var providerEnvironment = environment.Where(pair => !pair.Key.StartsWith("ARROWCOL_")).ToArray();
+
+        WindowsLocalRuntime.SetEnvironment(environment, "identity.key", deltaRoot: null);
+
+        foreach (var (key, value) in providerEnvironment) Assert.Equal(value, environment[key]);
+        Assert.False(environment.ContainsKey("ARROWCOL_DELTA_ROOT"));
+        Assert.Equal("identity.key", environment["ARROWCOL_CATALOG_DDL_IDENTITY_SECRET_FILE"]);
+    }
+
+    [Fact]
     public void DefaultRunsThePackagedConfigWithTheDeltaEnvironment()
     {
         var root = Directory.CreateTempSubdirectory("arrowcol-runtime-");

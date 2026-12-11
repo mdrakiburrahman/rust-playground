@@ -860,6 +860,7 @@ mod tests {
                 ddl_dir: None,
                 retained_events: 8,
                 ingestion_layout: false,
+                bootstrap_concurrency: 4,
             },
             server.config.clone(),
         )

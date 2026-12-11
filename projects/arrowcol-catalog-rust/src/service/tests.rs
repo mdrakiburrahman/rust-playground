@@ -17,6 +17,7 @@ fn config(root: &Path) -> CatalogConfig {
         ddl_dir: None,
         retained_events: 4,
         ingestion_layout: false,
+        bootstrap_concurrency: 4,
     }
 }
 
@@ -461,6 +462,83 @@ async fn committed_delta_restart_and_concurrent_evolution() -> Result<()> {
             .partition_columns
             .is_empty()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn parallel_seed_bootstrap_publishes_in_file_order_and_restarts_by_adoption() -> Result<()> {
+    let seeds = [
+        ("01.sql", "CREATE TABLE arrowcol.default.a (id BIGINT) USING DELTA"),
+        ("02.sql", "CREATE TABLE arrowcol.default.b (id BIGINT) USING DELTA"),
+        ("03.sql", "CREATE TABLE arrowcol.default.a (id BIGINT) USING DELTA"),
+        ("04.sql", "ALTER TABLE arrowcol.default.b ADD COLUMNS (note STRING)"),
+        ("05.sql", "CREATE TABLE arrowcol.default.c (id BIGINT) USING DELTA"),
+        ("06.sql", "CREATE TABLE arrowcol.default.d (id BIGINT) USING DELTA"),
+    ];
+    let open = |root: &Path, concurrency| {
+        let dir = root.join("seeds");
+        std::fs::create_dir_all(&dir)?;
+        for (name, sql) in seeds {
+            std::fs::write(dir.join(name), sql)?;
+        }
+        let mut cfg = config(root);
+        cfg.ddl_dir = Some(dir);
+        cfg.retained_events = 16;
+        cfg.bootstrap_concurrency = concurrency;
+        Ok::<_, anyhow::Error>(CatalogService::open(cfg))
+    };
+    let events = |service: &CatalogService| {
+        let service = service.clone();
+        async move {
+            let state = service.state.lock().await;
+            state
+                .events
+                .iter()
+                .map(|event| {
+                    let position = event.position.as_ref().map(|position| position.event_id);
+                    let table = event.table.as_ref().map(|table| table.table.clone());
+                    (position, event.event_type, table, event.schema_version)
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    let serial_root = tempfile::tempdir()?;
+    let serial = events(&open(serial_root.path(), 1)?.await?).await;
+    let root = tempfile::tempdir()?;
+    let parallel = events(&open(root.path(), 8)?.await?).await;
+    assert_eq!(parallel, serial);
+    let names = parallel
+        .iter()
+        .map(|event| (event.0, event.2.as_deref()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        [
+            (Some(1), Some("a")),
+            (Some(2), Some("b")),
+            (Some(3), Some("b")),
+            (Some(4), Some("c")),
+            (Some(5), Some("d"))
+        ]
+    );
+    let restarted = open(root.path(), 8)?.await?;
+    assert_eq!(restarted.state.lock().await.event_id, 0);
+    let snapshot = restarted.get_snapshot(Request::new(rpc::Empty {})).await?.into_inner();
+    assert_eq!(snapshot.tables.len(), 4);
+    let b = name_identity(&["arrowcol".into(), "default".into(), "b".into()])?;
+    assert_eq!(
+        restarted
+            .store
+            .current_schema(&b)
+            .await?
+            .context("b schema")?
+            .fields()
+            .len(),
+        2
+    );
+    let mut invalid = config(root.path());
+    invalid.bootstrap_concurrency = 0;
+    assert!(CatalogService::open(invalid).await.is_err());
     Ok(())
 }
 

@@ -22,7 +22,7 @@ tracing-subscriber = { workspace = true, features = ["registry"] }
 serde_json = "1"
 arrowcol-dataflow-components = { path = "../../crates/arrowcol-dataflow-components" }
 arrowcol-tunables = { path = "../../crates/arrowcol-tunables" }
-dfe-host = { path = "../../crates/dfe-host", features = ["durable-buffer", "crypto-ring"] }
+dfe-host = { path = "../../crates/dfe-host", features = ["durable-buffer", "crypto-ring", "azure-identity-auth"] }
 core_affinity = "0.8"
 otel-arrow-dfe-config = { path = "../../submodules/otel-arrow/rust/otap-dataflow/crates/config" }
 otel-arrow-dfe-core-nodes = { path = "../../submodules/otel-arrow/rust/otap-dataflow/crates/core-nodes", default-features = false, features = ["durable-buffer"] }
